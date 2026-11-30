@@ -508,6 +508,49 @@ def test_email_alert_fires_immediately_on_account_ready_drop_while_status_stays_
     assert payload["account_ready"] is False
 
 
+def test_email_alert_treats_legacy_state_file_without_account_ready_as_unknown(
+    tmp_path,
+):
+    """A notification-state file written before this change has no
+    "account_ready" key. The first read after upgrading must not
+    misinterpret that absence as a prior True (which would falsely fire a
+    "new incident" alert for an outage that was already known), nor as a
+    prior False (which would miss a genuinely new drop). It must be
+    treated as unknown, falling through to the existing
+    status-transition/cooldown behaviour unchanged."""
+    state = tmp_path / "notification.json"
+    state.write_text(
+        json.dumps(
+            {
+                "status": "CRITICAL",
+                "last_sent_at": NOW.isoformat(timespec="seconds"),
+                "last_attempt_at": NOW.isoformat(timespec="seconds"),
+                "last_error": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    still_disconnected = _evaluate(
+        accounting=None,
+        accounting_error="missing historical FX",
+        reconciliation=_reconciliation(account_ready=False),
+    )
+    sent = []
+    outcome = module.maybe_send_monitor_email_alert(
+        still_disconnected,
+        sender="owner@example.com",
+        app_password="secret",
+        now=NOW + timedelta(minutes=5),
+        state_path=state,
+        cooldown_hours=12,
+        send_mail_fn=lambda *args: sent.append(args),
+    )
+    assert outcome == "UNCHANGED_SUPPRESSED"
+    assert sent == []
+    payload = json.loads(state.read_text(encoding="utf-8"))
+    assert payload["account_ready"] is False
+
+
 def test_email_alert_does_not_repeat_for_each_cycle_while_account_ready_stays_false(
     tmp_path,
 ):
