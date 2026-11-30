@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -455,6 +455,153 @@ def test_email_alert_repeats_after_bounded_cooldown(tmp_path):
         send_mail_fn=lambda *args: sent.append(args),
     )
     assert repeated == "SENT"
+    assert len(sent) == 2
+
+
+def test_email_alert_fires_immediately_on_account_ready_drop_while_status_stays_critical(
+    tmp_path,
+):
+    """A pre-existing, unrelated CRITICAL (e.g. an accounting evidence
+    blocker) must not mask a brand-new broker-connectivity drop: when
+    account_ready flips True -> False the status string stays "CRITICAL"
+    both before and after, so the plain status-transition check alone
+    would suppress it. account_ready dropping must notify immediately,
+    even though status did not change and the 12h cooldown has not
+    elapsed."""
+    still_connected = _evaluate(
+        accounting=None,
+        accounting_error="missing historical FX",
+        reconciliation=_reconciliation(account_ready=True),
+    )
+    assert still_connected.status == "CRITICAL"
+    newly_disconnected = _evaluate(
+        accounting=None,
+        accounting_error="missing historical FX",
+        reconciliation=_reconciliation(account_ready=False),
+    )
+    assert newly_disconnected.status == "CRITICAL"
+
+    sent = []
+    state = tmp_path / "notification.json"
+    baseline = module.maybe_send_monitor_email_alert(
+        still_connected,
+        sender="owner@example.com",
+        app_password="secret",
+        now=NOW,
+        state_path=state,
+        cooldown_hours=12,
+        send_mail_fn=lambda *args: sent.append(args),
+    )
+    dropped = module.maybe_send_monitor_email_alert(
+        newly_disconnected,
+        sender="owner@example.com",
+        app_password="secret",
+        now=NOW + timedelta(minutes=5),
+        state_path=state,
+        cooldown_hours=12,
+        send_mail_fn=lambda *args: sent.append(args),
+    )
+    assert baseline == "SENT"
+    assert dropped == "SENT"
+    assert len(sent) == 2
+    payload = json.loads(state.read_text(encoding="utf-8"))
+    assert payload["account_ready"] is False
+
+
+def test_email_alert_does_not_repeat_for_each_cycle_while_account_ready_stays_false(
+    tmp_path,
+):
+    """Once the new-incident alert has fired, repeated cycles that remain
+    disconnected must not re-fire as a "new" incident on every 15-minute
+    cycle; only the existing status-transition/cooldown rules should apply."""
+    disconnected = _evaluate(
+        accounting=None,
+        accounting_error="missing historical FX",
+        reconciliation=_reconciliation(account_ready=False),
+    )
+    sent = []
+    state = tmp_path / "notification.json"
+    first = module.maybe_send_monitor_email_alert(
+        disconnected,
+        sender="owner@example.com",
+        app_password="secret",
+        now=NOW,
+        state_path=state,
+        cooldown_hours=12,
+        send_mail_fn=lambda *args: sent.append(args),
+    )
+    second = module.maybe_send_monitor_email_alert(
+        disconnected,
+        sender="owner@example.com",
+        app_password="secret",
+        now=NOW + timedelta(minutes=15),
+        state_path=state,
+        cooldown_hours=12,
+        send_mail_fn=lambda *args: sent.append(args),
+    )
+    third = module.maybe_send_monitor_email_alert(
+        disconnected,
+        sender="owner@example.com",
+        app_password="secret",
+        now=NOW + timedelta(hours=1),
+        state_path=state,
+        cooldown_hours=12,
+        send_mail_fn=lambda *args: sent.append(args),
+    )
+    assert first == "SENT"
+    assert second == "UNCHANGED_SUPPRESSED"
+    assert third == "UNCHANGED_SUPPRESSED"
+    assert len(sent) == 1
+
+
+def test_email_alert_re_fires_as_new_incident_after_recovery_then_another_drop(
+    tmp_path,
+):
+    """After account_ready recovers to True and later drops to False again,
+    that second drop must be treated as a brand-new incident and notified
+    immediately, not suppressed as a continuation of the first."""
+    disconnected = _evaluate(
+        accounting=None,
+        accounting_error="missing historical FX",
+        reconciliation=_reconciliation(account_ready=False),
+    )
+    recovered = _evaluate(
+        accounting=None,
+        accounting_error="missing historical FX",
+        reconciliation=_reconciliation(account_ready=True),
+    )
+    sent = []
+    state = tmp_path / "notification.json"
+    first_drop = module.maybe_send_monitor_email_alert(
+        disconnected,
+        sender="owner@example.com",
+        app_password="secret",
+        now=NOW,
+        state_path=state,
+        cooldown_hours=12,
+        send_mail_fn=lambda *args: sent.append(args),
+    )
+    after_recovery = module.maybe_send_monitor_email_alert(
+        recovered,
+        sender="owner@example.com",
+        app_password="secret",
+        now=NOW + timedelta(minutes=15),
+        state_path=state,
+        cooldown_hours=12,
+        send_mail_fn=lambda *args: sent.append(args),
+    )
+    second_drop = module.maybe_send_monitor_email_alert(
+        disconnected,
+        sender="owner@example.com",
+        app_password="secret",
+        now=NOW + timedelta(minutes=30),
+        state_path=state,
+        cooldown_hours=12,
+        send_mail_fn=lambda *args: sent.append(args),
+    )
+    assert first_drop == "SENT"
+    assert after_recovery == "UNCHANGED_SUPPRESSED"
+    assert second_drop == "SENT"
     assert len(sent) == 2
 
 
