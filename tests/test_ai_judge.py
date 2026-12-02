@@ -2,6 +2,9 @@ import json
 import socket
 import urllib.error
 
+import httpx2
+import openai
+
 from ai_asset_platform.ai import create_safe_fallback, judge_with_ai
 from ai_asset_platform.ai.ai_judge import classify_ai_failure
 
@@ -165,6 +168,96 @@ def test_classify_ai_failure_detects_gemini_connect_timeout_wrapped_in_urlerror(
         ) from url_error
     except RuntimeError as exc:
         assert classify_ai_failure(exc) == "TIMEOUT"
+
+
+def test_classify_ai_failure_detects_openai_sdk_timeout():
+    """Codexレビュー(PR #383)指摘の回帰テスト。
+
+    openai SDKのAPITimeoutErrorは組み込みのTimeoutErrorを継承しない
+    (APIConnectionError -> APIError -> OpenAIError -> Exception)ため、
+    openai_client.pyの`except Exception as exc: raise RuntimeError(...)
+    from exc`で包まれたあと、以前の実装ではTIMEOUTへ分類できなかった。
+    """
+
+    request = httpx2.Request("POST", "https://example.invalid/v1/responses")
+    timeout_error = openai.APITimeoutError(request=request)
+
+    try:
+        raise RuntimeError(f"OpenAI API通信に失敗しました: {timeout_error}") from timeout_error
+    except RuntimeError as exc:
+        assert classify_ai_failure(exc) == "TIMEOUT"
+
+
+def test_classify_ai_failure_detects_openai_sdk_rate_limit():
+    """Codexレビュー(PR #383)指摘の回帰テスト。
+
+    openai SDKのRateLimitError(status_code=429)はurllib.error.HTTPErrorでは
+    ないため、以前の実装ではRATE_LIMITへ分類できなかった。
+    """
+
+    request = httpx2.Request("POST", "https://example.invalid/v1/responses")
+    response = httpx2.Response(429, request=request)
+    rate_limit_error = openai.RateLimitError(
+        "rate limited", response=response, body=None
+    )
+
+    try:
+        raise RuntimeError(
+            f"OpenAI API通信に失敗しました: {rate_limit_error}"
+        ) from rate_limit_error
+    except RuntimeError as exc:
+        assert classify_ai_failure(exc) == "RATE_LIMIT"
+
+
+def test_classify_ai_failure_detects_gemini_empty_response():
+    """Codexレビュー(PR #383)指摘の回帰テスト。
+
+    gemini_client.pyは応答本文が空のとき、原因例外を持たない素の
+    `raise RuntimeError("Geminiから空の応答が返されました。")`を送出する。
+    `__cause__`が無いため、以前の実装ではMALFORMED_RESPONSEへ分類できず
+    OTHERになっていた。
+    """
+
+    exc = RuntimeError("Geminiから空の応答が返されました。")
+    assert classify_ai_failure(exc) == "MALFORMED_RESPONSE"
+
+
+def test_classify_ai_failure_detects_openai_empty_response():
+    """openai_client.py版の空応答(原因例外なし)も同様にMALFORMED_RESPONSEへ
+    分類する回帰テスト。"""
+
+    exc = RuntimeError("OpenAIから空の応答が返されました。")
+    assert classify_ai_failure(exc) == "MALFORMED_RESPONSE"
+
+
+def test_judge_with_ai_classifies_gemini_connect_timeout_end_to_end():
+    """Codexレビュー(PR #383)指摘#1の、実際の`GeminiProvider`/`GeminiClient`
+    経路を通した再現確認(これまでの`test_classify_ai_failure_detects_
+    gemini_connect_timeout_wrapped_in_urlerror`は手作りの例外チェーンのみ
+    での確認だった)。
+
+    Codexが指摘した通り「`URLError(TimeoutError('connection timed out'))`
+    を送出するopener」を`GeminiProvider(opener=...)`経由で渡し、
+    `judge_with_ai()`の最終結果までTIMEOUTに分類されることを確認する。
+    """
+
+    from ai_asset_platform.ai.providers.gemini_provider import GeminiProvider
+
+    def _timeout_opener(request, timeout=None):
+        raise urllib.error.URLError(TimeoutError("connection timed out"))
+
+    provider = GeminiProvider(
+        model="gemini-3-flash",
+        api_key="dummy-key-for-test",
+        opener=_timeout_opener,
+    )
+
+    result = judge_with_ai({"ticker": "7203.T"}, provider=provider)
+
+    assert result.signal == "HOLD"
+    assert result.available is False
+    assert result.failure_category == "TIMEOUT"
+    assert "connection timed out" not in result.reason
 
 
 def test_judge_with_ai_reason_never_contains_credential_like_text():

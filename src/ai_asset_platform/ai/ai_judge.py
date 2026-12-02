@@ -23,6 +23,26 @@ _MALFORMED_RESPONSE_CAUSES = (
     JSONDecodeError,
 )
 
+# gemini_client.py/openai_client.py が応答本文が空のときに自ら送出する、
+# 固定・既知の文言そのもの(原因となる例外を持たない素のRuntimeErrorの
+# ため、_MALFORMED_RESPONSE_CAUSESの型チェックに掛からない)。
+# Codexレビュー(PR #383)指摘: これらはOTHERへ誤分類されていた。
+# 他の安全な固定文判定と同様、完全一致でのみ扱う(メッセージ内容を
+# 一般には読まない)。
+_EMPTY_RESPONSE_MESSAGES = frozenset(
+    {
+        "Geminiから空の応答が返されました。",
+        "OpenAIから空の応答が返されました。",
+    }
+)
+
+# openaiパッケージはai_judge.pyの必須依存ではない(プロバイダー非依存の
+# 分類ロジックのため)。未インストール環境でも壊れないよう任意importにする。
+try:
+    import openai as _openai
+except ImportError:  # pragma: no cover - openai未インストール環境向け
+    _openai = None
+
 # 各AIProvider実装(claude_provider.py/gemini_provider.py/openai_provider.py)が
 # request_function未設定時に自らraiseする、固定・既知の案内文そのもの。
 #
@@ -93,6 +113,11 @@ def classify_ai_failure(exc: BaseException) -> str:
     if any(isinstance(item, TimeoutError) for item in related):
         return FAILURE_CATEGORY_TIMEOUT
 
+    if _openai is not None and any(
+        isinstance(item, _openai.APITimeoutError) for item in related
+    ):
+        return FAILURE_CATEGORY_TIMEOUT
+
     http_errors = [
         item for item in related if isinstance(item, urllib.error.HTTPError)
     ]
@@ -100,7 +125,17 @@ def classify_ai_failure(exc: BaseException) -> str:
     if any(item.code == 429 for item in http_errors):
         return FAILURE_CATEGORY_RATE_LIMIT
 
+    if _openai is not None and any(
+        isinstance(item, _openai.APIStatusError)
+        and getattr(item, "status_code", None) == 429
+        for item in related
+    ):
+        return FAILURE_CATEGORY_RATE_LIMIT
+
     if any(isinstance(item, _MALFORMED_RESPONSE_CAUSES) for item in related):
+        return FAILURE_CATEGORY_MALFORMED_RESPONSE
+
+    if any(str(item) in _EMPTY_RESPONSE_MESSAGES for item in related):
         return FAILURE_CATEGORY_MALFORMED_RESPONSE
 
     return FAILURE_CATEGORY_OTHER
