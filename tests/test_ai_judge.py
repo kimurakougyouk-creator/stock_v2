@@ -155,3 +155,48 @@ def test_judge_with_ai_reason_never_contains_credential_like_text():
 
     assert "SECRET" not in result.reason
     assert "sk-" not in result.reason
+
+
+def test_judge_with_ai_does_not_leak_text_appended_to_not_configured_marker():
+    """Codexレビュー(PR #383)指摘の回帰テスト: 「通信機能が未設定です」を
+    含む例外文に、ダミーの機密情報らしき文字列を連結しても、その原文は
+    reasonへ一切転記されない(部分一致ではなく完全一致でのみ、こちら側の
+    固定文を安全に通す設計になっていることの確認)。"""
+
+    class LeakyNotConfiguredProvider:
+        name = "leaky-not-configured"
+
+        def evaluate(self, market_data):
+            raise RuntimeError(
+                "Gemini通信機能が未設定です。"
+                "API接続を設定するまでは安全なHOLDを使用します。"
+                "api_key=sk-SECRET-TOKEN-12345"
+            )
+
+    result = judge_with_ai({}, provider=LeakyNotConfiguredProvider())
+
+    assert result.signal == "HOLD"
+    assert result.available is False
+    assert "SECRET" not in result.reason
+    assert "api_key" not in result.reason
+
+
+def test_judge_with_ai_passes_through_exact_known_not_configured_message():
+    """3プロバイダーの固定・既知の案内文そのものだけは、完全一致なので
+    そのまま使われる(回帰: 正規のメッセージまで誤ってOTHER扱いしない)。"""
+
+    class NotConfiguredProvider:
+        name = "not-configured"
+
+        def evaluate(self, market_data):
+            raise RuntimeError(
+                "Gemini通信機能が未設定です。"
+                "API接続を設定するまでは安全なHOLDを使用します。"
+            )
+
+    result = judge_with_ai({}, provider=NotConfiguredProvider())
+
+    assert result.reason == (
+        "Gemini通信機能が未設定です。"
+        "API接続を設定するまでは安全なHOLDを使用します。"
+    )

@@ -24,9 +24,20 @@ _MALFORMED_RESPONSE_CAUSES = (
 )
 
 # 各AIProvider実装(claude_provider.py/gemini_provider.py/openai_provider.py)が
-# request_function未設定時に自らraiseする固定メッセージに共通する部分文字列。
-# 外部応答や機微情報を一切含まない、こちら側の既知の案内文であることの目印。
-_NOT_CONFIGURED_MARKER = "通信機能が未設定です"
+# request_function未設定時に自らraiseする、固定・既知の案内文そのもの。
+#
+# Codexレビュー(PR #383)指摘: 以前は部分一致(「通信機能が未設定です」を
+# 含むか)で判定し、一致すれば例外文"全体"をそのまま返していた。これだと、
+# 同じ例外メッセージに他の(機微情報を含む)文字列が連結・付加されていても
+# marker部分一致だけで素通りしてしまう。
+# 完全一致だけを許可することで、この3つの固定文以外は絶対に素通りさせない。
+_NOT_CONFIGURED_MESSAGES = frozenset(
+    {
+        f"{_name}通信機能が未設定です。"
+        "API接続を設定するまでは安全なHOLDを使用します。"
+        for _name in ("Gemini", "Claude", "OpenAI")
+    }
+)
 
 
 def classify_ai_failure(exc: BaseException) -> str:
@@ -149,10 +160,11 @@ def judge_with_ai(
     try:
         raw_result = provider.evaluate(market_data)
     except Exception as exc:
-        if _NOT_CONFIGURED_MARKER in str(exc):
-            # 各プロバイダーのevaluate()が未設定時に自ら返す、固定・安全な
-            # 案内文(例:「Gemini通信機能が未設定です」)。外部応答の原文
-            # や機微情報を含まない既知の文言なので、そのまま使ってよい。
+        if str(exc) in _NOT_CONFIGURED_MESSAGES:
+            # 例外メッセージが、各プロバイダーのevaluate()が未設定時に
+            # 自ら返す固定文と"完全一致"した場合のみ、その固定文自体を
+            # 返す(str(exc)をそのまま返しても、ここでは一致した固定文
+            # と同一であり、他の文字列が連結されていれば一致しない)。
             return create_safe_fallback(str(exc))
 
         # ここに来るのは、ネットワーク呼び出し等で生じた予測できない例外。
