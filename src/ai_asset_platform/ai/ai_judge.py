@@ -1,10 +1,62 @@
 from __future__ import annotations
 
+import urllib.error
 from dataclasses import dataclass
+from json import JSONDecodeError
 from typing import Any, Mapping, Protocol
 
 
 VALID_SIGNALS = {"BUY", "SELL", "HOLD"}
+
+# AIが利用できなかった場合の大分類。例外の原文やAPIキーなどの機微情報は
+# 保持せず、この4区分だけをdecision_log.csvへ残す(ユーザー2026-12-03指示)。
+FAILURE_CATEGORY_TIMEOUT = "TIMEOUT"
+FAILURE_CATEGORY_RATE_LIMIT = "RATE_LIMIT"
+FAILURE_CATEGORY_MALFORMED_RESPONSE = "MALFORMED_RESPONSE"
+FAILURE_CATEGORY_OTHER = "OTHER"
+
+_MALFORMED_RESPONSE_CAUSES = (
+    ValueError,
+    TypeError,
+    KeyError,
+    IndexError,
+    JSONDecodeError,
+)
+
+# 各AIProvider実装(claude_provider.py/gemini_provider.py/openai_provider.py)が
+# request_function未設定時に自らraiseする固定メッセージに共通する部分文字列。
+# 外部応答や機微情報を一切含まない、こちら側の既知の案内文であることの目印。
+_NOT_CONFIGURED_MARKER = "通信機能が未設定です"
+
+
+def classify_ai_failure(exc: BaseException) -> str:
+    """
+    AI評価時の例外を4分類のどれかへ振り分ける。
+
+    例外の原文やAPIキーなどの機微情報は見ない。例外・原因の「型」と
+    (あれば)HTTPステータスコードだけを使って分類する。
+    """
+
+    cause = exc.__cause__
+
+    if isinstance(exc, TimeoutError) or isinstance(cause, TimeoutError):
+        return FAILURE_CATEGORY_TIMEOUT
+
+    http_error = (
+        exc
+        if isinstance(exc, urllib.error.HTTPError)
+        else cause if isinstance(cause, urllib.error.HTTPError) else None
+    )
+
+    if http_error is not None and http_error.code == 429:
+        return FAILURE_CATEGORY_RATE_LIMIT
+
+    if isinstance(exc, _MALFORMED_RESPONSE_CAUSES) or isinstance(
+        cause, _MALFORMED_RESPONSE_CAUSES
+    ):
+        return FAILURE_CATEGORY_MALFORMED_RESPONSE
+
+    return FAILURE_CATEGORY_OTHER
 
 
 @dataclass(frozen=True)
@@ -17,6 +69,8 @@ class AIJudgeResult:
     reason: str
     provider: str
     available: bool
+    # 利用不可だった場合の大分類。利用可能だった場合は空文字。
+    failure_category: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -26,6 +80,7 @@ class AIJudgeResult:
             "reason": self.reason,
             "provider": self.provider,
             "available": self.available,
+            "failure_category": self.failure_category,
         }
 
 
@@ -63,6 +118,8 @@ def _normalize_confidence(value: Any, default: float = 0.0) -> float:
 
 def create_safe_fallback(
     reason: str = "AIが未設定のため、安全側でHOLDとします。",
+    *,
+    failure_category: str = "",
 ) -> AIJudgeResult:
     """AIが使えない場合の安全な初期結果を返す。"""
 
@@ -73,6 +130,7 @@ def create_safe_fallback(
         reason=reason,
         provider="none",
         available=False,
+        failure_category=failure_category,
     )
 
 
@@ -91,13 +149,24 @@ def judge_with_ai(
     try:
         raw_result = provider.evaluate(market_data)
     except Exception as exc:
+        if _NOT_CONFIGURED_MARKER in str(exc):
+            # 各プロバイダーのevaluate()が未設定時に自ら返す、固定・安全な
+            # 案内文(例:「Gemini通信機能が未設定です」)。外部応答の原文
+            # や機微情報を含まない既知の文言なので、そのまま使ってよい。
+            return create_safe_fallback(str(exc))
+
+        # ここに来るのは、ネットワーク呼び出し等で生じた予測できない例外。
+        # 原文(APIキーや応答本文など機微情報を含みうる)は保持せず、
+        # 4区分の分類だけをfailure_categoryへ残す。
         return create_safe_fallback(
-            f"AI評価中にエラーが発生したため、安全側でHOLDとします。{exc}"
+            "AI評価中にエラーが発生したため、安全側でHOLDとします。",
+            failure_category=classify_ai_failure(exc),
         )
 
     if not isinstance(raw_result, Mapping):
         return create_safe_fallback(
-            "AI評価結果の形式が不正なため、安全側でHOLDとします。"
+            "AI評価結果の形式が不正なため、安全側でHOLDとします。",
+            failure_category=FAILURE_CATEGORY_MALFORMED_RESPONSE,
         )
 
     signal = _normalize_signal(raw_result.get("signal"))

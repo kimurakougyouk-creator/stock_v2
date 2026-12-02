@@ -1,4 +1,8 @@
+import json
+import urllib.error
+
 from ai_asset_platform.ai import create_safe_fallback, judge_with_ai
+from ai_asset_platform.ai.ai_judge import classify_ai_failure
 
 
 def test_create_safe_fallback_returns_hold():
@@ -69,13 +73,15 @@ def test_judge_with_ai_returns_fallback_when_provider_fails():
         name = "failing-ai"
 
         def evaluate(self, market_data):
-            raise RuntimeError("接続失敗")
+            raise RuntimeError("接続失敗(ここにAPIキー等の機微情報が入りうる)")
 
     result = judge_with_ai({}, provider=FailingProvider())
 
     assert result.signal == "HOLD"
     assert result.available is False
-    assert "接続失敗" in result.reason
+    # 例外の原文(機微情報を含みうる)はreasonへ残さない。分類だけ残す。
+    assert "接続失敗" not in result.reason
+    assert result.failure_category == "OTHER"
 
 
 def test_judge_with_ai_returns_fallback_for_invalid_response():
@@ -90,3 +96,62 @@ def test_judge_with_ai_returns_fallback_for_invalid_response():
     assert result.signal == "HOLD"
     assert result.available is False
     assert "形式" in result.reason
+    assert result.failure_category == "MALFORMED_RESPONSE"
+
+
+def test_classify_ai_failure_detects_timeout():
+    assert classify_ai_failure(TimeoutError("timed out")) == "TIMEOUT"
+
+
+def test_classify_ai_failure_detects_timeout_via_cause():
+    try:
+        raise RuntimeError("wrapped") from TimeoutError("timed out")
+    except RuntimeError as exc:
+        assert classify_ai_failure(exc) == "TIMEOUT"
+
+
+def test_classify_ai_failure_detects_rate_limit_via_http_429():
+    http_error = urllib.error.HTTPError(
+        "https://example.invalid", 429, "Too Many Requests", {}, None
+    )
+    try:
+        raise RuntimeError("wrapped") from http_error
+    except RuntimeError as exc:
+        assert classify_ai_failure(exc) == "RATE_LIMIT"
+
+
+def test_classify_ai_failure_does_not_treat_other_http_codes_as_rate_limit():
+    http_error = urllib.error.HTTPError(
+        "https://example.invalid", 500, "Server Error", {}, None
+    )
+    try:
+        raise RuntimeError("wrapped") from http_error
+    except RuntimeError as exc:
+        assert classify_ai_failure(exc) == "OTHER"
+
+
+def test_classify_ai_failure_detects_malformed_response_via_cause():
+    try:
+        raise RuntimeError("wrapped") from json.JSONDecodeError("bad", "{}", 0)
+    except RuntimeError as exc:
+        assert classify_ai_failure(exc) == "MALFORMED_RESPONSE"
+
+
+def test_classify_ai_failure_falls_back_to_other():
+    assert classify_ai_failure(RuntimeError("何か分からないエラー")) == "OTHER"
+
+
+def test_judge_with_ai_reason_never_contains_credential_like_text():
+    """信頼情報(APIキーなど)が万一例外メッセージに含まれていても、
+    reasonへは一切転記しない(分類のみ記録する設計の回帰テスト)。"""
+
+    class LeakyProvider:
+        name = "leaky-ai"
+
+        def evaluate(self, market_data):
+            raise RuntimeError("Authorization: Bearer sk-SECRET-TOKEN-12345")
+
+    result = judge_with_ai({}, provider=LeakyProvider())
+
+    assert "SECRET" not in result.reason
+    assert "sk-" not in result.reason

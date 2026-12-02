@@ -18,6 +18,9 @@ class FinalDecisionResult:
     ai_signal: str
     ai_confidence: float
     ai_available: bool
+    # AIが利用できなかった場合の大分類(TIMEOUT/RATE_LIMIT/
+    # MALFORMED_RESPONSE/OTHER)。利用できた場合は空文字。
+    ai_failure_category: str = ""
 
 
 def determine_final_decision(
@@ -56,6 +59,7 @@ def determine_final_decision(
             ai_signal=ai_signal,
             ai_confidence=float(ai_result.confidence),
             ai_available=False,
+            ai_failure_category=ai_result.failure_category,
         )
 
     if float(ai_result.confidence) < minimum_ai_confidence:
