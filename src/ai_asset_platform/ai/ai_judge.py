@@ -40,6 +40,46 @@ _NOT_CONFIGURED_MESSAGES = frozenset(
 )
 
 
+def _iter_related_exceptions(exc: BaseException):
+    """
+    exc自身と、そこから辿れる関連例外をすべて列挙する。
+
+    Codexレビュー(PR #383)指摘: 以前は`exc.__cause__`しか見ておらず、
+    Geminiの接続タイムアウトを拾えなかった。urllibは接続時のタイムアウト
+    (socket.timeout/TimeoutError)を`raise URLError(err)`という素のraiseで
+    包む(`__cause__`は設定されず、暗黙の`__context__`だけが設定される)。
+    さらにGeminiClient側がそのURLErrorを`raise RuntimeError(...) from exc`
+    で包み直すため、最終的に捕まえる例外から見ると、本当のTimeoutErrorは
+    `__cause__`ではなく、その先の`__context__`や`URLError.reason`に
+    入っている。そこで`__cause__`・`__context__`・(URLErrorなどが持つ)
+    `reason`属性のすべてを辿る。
+    """
+
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+
+    while stack:
+        current = stack.pop()
+
+        if current is None or id(current) in seen:
+            continue
+
+        seen.add(id(current))
+        yield current
+
+        cause = getattr(current, "__cause__", None)
+        if isinstance(cause, BaseException):
+            stack.append(cause)
+
+        context = getattr(current, "__context__", None)
+        if isinstance(context, BaseException):
+            stack.append(context)
+
+        reason = getattr(current, "reason", None)
+        if isinstance(reason, BaseException):
+            stack.append(reason)
+
+
 def classify_ai_failure(exc: BaseException) -> str:
     """
     AI評価時の例外を4分類のどれかへ振り分ける。
@@ -48,23 +88,19 @@ def classify_ai_failure(exc: BaseException) -> str:
     (あれば)HTTPステータスコードだけを使って分類する。
     """
 
-    cause = exc.__cause__
+    related = list(_iter_related_exceptions(exc))
 
-    if isinstance(exc, TimeoutError) or isinstance(cause, TimeoutError):
+    if any(isinstance(item, TimeoutError) for item in related):
         return FAILURE_CATEGORY_TIMEOUT
 
-    http_error = (
-        exc
-        if isinstance(exc, urllib.error.HTTPError)
-        else cause if isinstance(cause, urllib.error.HTTPError) else None
-    )
+    http_errors = [
+        item for item in related if isinstance(item, urllib.error.HTTPError)
+    ]
 
-    if http_error is not None and http_error.code == 429:
+    if any(item.code == 429 for item in http_errors):
         return FAILURE_CATEGORY_RATE_LIMIT
 
-    if isinstance(exc, _MALFORMED_RESPONSE_CAUSES) or isinstance(
-        cause, _MALFORMED_RESPONSE_CAUSES
-    ):
+    if any(isinstance(item, _MALFORMED_RESPONSE_CAUSES) for item in related):
         return FAILURE_CATEGORY_MALFORMED_RESPONSE
 
     return FAILURE_CATEGORY_OTHER

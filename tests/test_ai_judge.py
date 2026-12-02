@@ -1,4 +1,5 @@
 import json
+import socket
 import urllib.error
 
 from ai_asset_platform.ai import create_safe_fallback, judge_with_ai
@@ -139,6 +140,31 @@ def test_classify_ai_failure_detects_malformed_response_via_cause():
 
 def test_classify_ai_failure_falls_back_to_other():
     assert classify_ai_failure(RuntimeError("何か分からないエラー")) == "OTHER"
+
+
+def test_classify_ai_failure_detects_gemini_connect_timeout_wrapped_in_urlerror():
+    """Codexレビュー(PR #383)指摘の回帰テスト。
+
+    urllibは接続時のタイムアウト(socket.timeout)を、素の
+    `raise URLError(err)`で包む(`__cause__`は設定されず、暗黙の
+    `__context__`だけが設定される。TimeoutError自体はURLErrorの
+    `reason`属性にも入る)。さらにGeminiClient.request()がそのURLErrorを
+    `raise RuntimeError(...) from exc`で包み直す。judge_with_ai()が
+    最終的に捕まえるのはこのRuntimeErrorであり、`__cause__`を1段しか
+    見ないと、間に挟まったURLError止まりでTimeoutErrorへ辿り着けない。
+    """
+
+    try:
+        raise socket.timeout("timed out")
+    except OSError as timeout_err:
+        url_error = urllib.error.URLError(timeout_err)
+
+    try:
+        raise RuntimeError(
+            f"Gemini API通信に失敗しました: {url_error.reason}"
+        ) from url_error
+    except RuntimeError as exc:
+        assert classify_ai_failure(exc) == "TIMEOUT"
 
 
 def test_judge_with_ai_reason_never_contains_credential_like_text():
