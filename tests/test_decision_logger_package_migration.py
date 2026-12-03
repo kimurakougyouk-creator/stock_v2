@@ -81,6 +81,7 @@ def test_log_file_and_fieldnames_compatible():
         "MALong",
         "AIScore",
         "AIProvider",
+        "AIFailureCategory",
     ]
 
 
