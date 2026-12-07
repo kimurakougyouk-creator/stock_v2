@@ -742,6 +742,10 @@ def maybe_send_monitor_email_alert(
         except (OSError, json.JSONDecodeError):
             previous = {}
     prior_status = str(previous.get("status", "")).strip().upper()
+    prior_account_ready_raw = previous.get("account_ready")
+    prior_account_ready = (
+        prior_account_ready_raw if isinstance(prior_account_ready_raw, bool) else None
+    )
     prior_sent = _parse_timestamp(previous.get("last_sent_at"))
     prior_attempt = _parse_timestamp(previous.get("last_attempt_at"))
     reference_time = prior_sent
@@ -760,6 +764,7 @@ def maybe_send_monitor_email_alert(
             state_path,
             {
                 "status": result.status,
+                "account_ready": result.account_ready,
                 "last_sent_at": None,
                 "last_attempt_at": None,
                 "last_error": None,
@@ -768,7 +773,14 @@ def maybe_send_monitor_email_alert(
         )
         return "BASELINE_RECORDED"
 
-    should_send = prior_status != result.status
+    # A fresh broker-connectivity drop (account_ready True -> False) is treated
+    # as a new incident and notified immediately, even while the overall status
+    # stays CRITICAL for an unrelated, already-known reason (e.g. a prior
+    # evidence blocker) and would otherwise mask the new failure from the
+    # status-transition check below.
+    account_ready_dropped = prior_account_ready is True and result.account_ready is False
+
+    should_send = prior_status != result.status or account_ready_dropped
     if (
         not should_send
         and result.status in {"WARNING", "CRITICAL"}
@@ -780,6 +792,7 @@ def maybe_send_monitor_email_alert(
             state_path,
             {
                 "status": result.status,
+                "account_ready": result.account_ready,
                 "last_sent_at": previous.get("last_sent_at"),
                 "last_attempt_at": previous.get("last_attempt_at"),
                 "last_error": previous.get("last_error"),
@@ -819,6 +832,7 @@ def maybe_send_monitor_email_alert(
             state_path,
             {
                 "status": result.status,
+                "account_ready": result.account_ready,
                 "last_sent_at": previous.get("last_sent_at"),
                 "last_attempt_at": now.isoformat(timespec="seconds"),
                 "last_error": str(exc),
@@ -830,6 +844,7 @@ def maybe_send_monitor_email_alert(
         state_path,
         {
             "status": result.status,
+            "account_ready": result.account_ready,
             "last_sent_at": now.isoformat(timespec="seconds"),
             "last_attempt_at": now.isoformat(timespec="seconds"),
             "last_error": None,
