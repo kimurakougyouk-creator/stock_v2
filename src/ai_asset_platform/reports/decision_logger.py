@@ -27,6 +27,7 @@ FIELDNAMES = [
     "MALong",
     "AIScore",
     "AIProvider",
+    "AIFailureCategory",
 ]
 
 
@@ -105,6 +106,7 @@ def log_decision(
     ma_long: float | None = None,
     ai_score: float | None = None,
     ai_provider: str = "",
+    ai_failure_category: str = "",
 ) -> None:
     """注文判断と分析データをCSVへ追記します。"""
 
@@ -155,5 +157,6 @@ def log_decision(
                 "MALong": _format_number(ma_long, 2),
                 "AIScore": _format_number(ai_score, 1),
                 "AIProvider": ai_provider,
+                "AIFailureCategory": ai_failure_category,
             }
         )
