@@ -817,6 +817,7 @@ def test_capture_persists_rows_as_they_arrive_across_retries(tmp_path, monkeypat
         max_attempts=5,
         retry_interval_seconds=0.0,
         captured_evidence_path=captured_path,
+        commission_ledger_path=tmp_path / "commission_ledger.json",
         sleep_fn=sleeps.append,
     )
 
@@ -862,6 +863,7 @@ def test_capture_persists_partial_evidence_without_fabricating_when_commission_n
         max_attempts=3,
         retry_interval_seconds=0.0,
         captured_evidence_path=captured_path,
+        commission_ledger_path=tmp_path / "commission_ledger.json",
         sleep_fn=lambda _seconds: None,
     )
 
@@ -897,6 +899,7 @@ def test_capture_returns_blocked_without_persisting_when_execution_never_arrives
         max_attempts=2,
         retry_interval_seconds=0.0,
         captured_evidence_path=captured_path,
+        commission_ledger_path=tmp_path / "commission_ledger.json",
         sleep_fn=lambda _seconds: None,
     )
 
@@ -937,6 +940,7 @@ def test_capture_treats_fully_captured_exec_id_as_complete_without_duplicating(t
         max_attempts=4,
         retry_interval_seconds=0.0,
         captured_evidence_path=captured_path,
+        commission_ledger_path=tmp_path / "commission_ledger.json",
         sleep_fn=lambda _seconds: None,
     )
 
@@ -1046,6 +1050,7 @@ def test_capture_rejects_conflicted_commission_and_stays_blocked(tmp_path, monke
         max_attempts=2,
         retry_interval_seconds=0.0,
         captured_evidence_path=captured_path,
+        commission_ledger_path=tmp_path / "commission_ledger.json",
         sleep_fn=lambda _seconds: None,
     )
 
@@ -1104,6 +1109,7 @@ def test_capture_retroactively_clears_commission_accepted_before_conflict_detect
         max_attempts=2,
         retry_interval_seconds=0.0,
         captured_evidence_path=captured_path,
+        commission_ledger_path=tmp_path / "commission_ledger.json",
         sleep_fn=lambda _seconds: None,
     )
 
@@ -1151,6 +1157,7 @@ def test_capture_rejects_conflicting_completed_order_rows_for_the_same_perm_id(
         max_attempts=2,
         retry_interval_seconds=0.0,
         captured_evidence_path=captured_path,
+        commission_ledger_path=tmp_path / "commission_ledger.json",
         sleep_fn=lambda _seconds: None,
     )
 
@@ -1200,6 +1207,7 @@ def test_capture_persists_a_changed_commission_value_not_just_its_presence(
         max_attempts=2,
         retry_interval_seconds=0.0,
         captured_evidence_path=captured_path,
+        commission_ledger_path=tmp_path / "commission_ledger.json",
         sleep_fn=lambda _seconds: None,
     )
 
@@ -1245,6 +1253,7 @@ def test_capture_persists_execution_row_even_if_a_later_attempt_raises(tmp_path,
             max_attempts=3,
             retry_interval_seconds=0.0,
             captured_evidence_path=captured_path,
+            commission_ledger_path=tmp_path / "commission_ledger.json",
             sleep_fn=lambda _seconds: None,
         )
         raise AssertionError("expected the simulated crash to propagate")
@@ -1300,6 +1309,7 @@ def test_capture_completes_a_previously_partial_capture_when_commission_arrives_
         max_attempts=2,
         retry_interval_seconds=0.0,
         captured_evidence_path=captured_path,
+        commission_ledger_path=tmp_path / "commission_ledger.json",
         sleep_fn=lambda _seconds: None,
     )
 
@@ -1343,3 +1353,169 @@ def test_augment_snapshot_restores_missing_completed_order_when_execution_and_co
     assert merged_execution.executions == (execution_row,)
     assert merged_commission.commissions == (commission_row,)
     assert merged_completed.orders == (completed_row,)
+
+
+# --- Commission ledger auto-sync (fix: commission-ledger-auto-sync) --------
+#
+# Before this fix, a newly captured commission row only landed in
+# captured_evidence_path (used by provenance verification); the separate
+# accounting ledger that strategy_profitability_evidence reads for
+# net-of-fee PnL stayed empty unless someone manually ran the one-shot
+# ibkr_commission_snapshot CLI before IBKR's own commission report aged
+# out -- exactly the same failure mode as the 2026-11-27 AAPL FX gap, for
+# a different field. These tests cover the fix.
+
+
+def test_capture_persists_a_new_commission_row_into_the_accounting_ledger(
+    tmp_path, monkeypatch
+):
+    captured_path = tmp_path / "captured.jsonl"
+    ledger_path = tmp_path / "commission_ledger.json"
+    execution_row = _execution()
+    commission_row = _commission()
+
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_execution_snapshot",
+        lambda timeout: _execution_snapshot(execution_row),
+    )
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_commission_snapshot",
+        lambda timeout: _commission_snapshot(commission_row),
+    )
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_completed_orders",
+        lambda timeout: _completed_order_snapshot(_completed_order()),
+    )
+
+    result = capture_broker_provenance_evidence_for_fill(
+        _fill(),
+        local_commission_report=_local_commission_report(_local_commission()),
+        account_currency="JPY",
+        max_attempts=1,
+        retry_interval_seconds=0.0,
+        captured_evidence_path=captured_path,
+        commission_ledger_path=ledger_path,
+        sleep_fn=lambda _seconds: None,
+    )
+
+    assert result.verified is True
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert ledger["commission_count"] == 1
+    assert ledger["commissions"][0]["exec_id"] == commission_row.exec_id
+    assert ledger["commissions"][0]["commission"] == commission_row.commission
+    assert ledger["order_sent"] is False
+    assert ledger["live_order_sent"] is False
+
+
+def test_capture_never_raises_when_ledger_already_has_a_conflicting_row(
+    tmp_path, monkeypatch
+):
+    captured_path = tmp_path / "captured.jsonl"
+    ledger_path = tmp_path / "commission_ledger.json"
+    ledger_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "paper_only": True,
+                "commission_count": 1,
+                "commissions": [
+                    {
+                        "exec_id": "exec-1",
+                        "commission": 999.0,
+                        "currency": "JPY",
+                        "realized_pnl": None,
+                        "yield_value": None,
+                        "yield_redemption_date": None,
+                    }
+                ],
+                "order_sent": False,
+                "live_order_sent": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    before = ledger_path.read_text(encoding="utf-8")
+
+    execution_row = _execution()
+    commission_row = _commission()  # exec_id="exec-1", a different commission value
+
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_execution_snapshot",
+        lambda timeout: _execution_snapshot(execution_row),
+    )
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_commission_snapshot",
+        lambda timeout: _commission_snapshot(commission_row),
+    )
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_completed_orders",
+        lambda timeout: _completed_order_snapshot(_completed_order()),
+    )
+
+    # Must never raise -- a conflicting ledger value is a best-effort
+    # ledger-merge failure, not a capture failure, and must not propagate.
+    result = capture_broker_provenance_evidence_for_fill(
+        _fill(),
+        local_commission_report=_local_commission_report(_local_commission()),
+        account_currency="JPY",
+        max_attempts=1,
+        retry_interval_seconds=0.0,
+        captured_evidence_path=captured_path,
+        commission_ledger_path=ledger_path,
+        sleep_fn=lambda _seconds: None,
+    )
+
+    assert result.verified is True
+    # The conflicting ledger row must survive untouched, not be clobbered.
+    assert ledger_path.read_text(encoding="utf-8") == before
+    # The captured-evidence row (a separate, independent store) must still
+    # have been persisted even though the ledger merge failed.
+    saved = [
+        json.loads(line)
+        for line in captured_path.read_text(encoding="utf-8").strip().splitlines()
+    ]
+    assert saved[-1]["commission"] is not None
+
+
+def test_capture_merges_a_second_fills_commission_without_losing_the_first(
+    tmp_path, monkeypatch
+):
+    captured_path = tmp_path / "captured.jsonl"
+    ledger_path = tmp_path / "commission_ledger.json"
+
+    def _run(fill, execution_row, commission_row):
+        monkeypatch.setattr(
+            provenance_module, "preview_ibkr_paper_execution_snapshot",
+            lambda timeout: _execution_snapshot(execution_row),
+        )
+        monkeypatch.setattr(
+            provenance_module, "preview_ibkr_paper_commission_snapshot",
+            lambda timeout: _commission_snapshot(commission_row),
+        )
+        monkeypatch.setattr(
+            provenance_module, "preview_ibkr_paper_completed_orders",
+            lambda timeout: _completed_order_snapshot(_completed_order()),
+        )
+        return capture_broker_provenance_evidence_for_fill(
+            fill,
+            local_commission_report=_local_commission_report(_local_commission()),
+            account_currency="JPY",
+            max_attempts=1,
+            retry_interval_seconds=0.0,
+            captured_evidence_path=captured_path,
+            commission_ledger_path=ledger_path,
+            sleep_fn=lambda _seconds: None,
+        )
+
+    first_execution = _execution(exec_id="exec-1")
+    first_commission = _commission(exec_id="exec-1")
+    _run(_fill(broker_exec_fills=[{"exec_id": "exec-1", "shares": 1.0}]), first_execution, first_commission)
+
+    second_execution = _execution(exec_id="exec-2")
+    second_commission = _commission(exec_id="exec-2", commission=55.0)
+    _run(_fill(broker_exec_fills=[{"exec_id": "exec-2", "shares": 1.0}]), second_execution, second_commission)
+
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert ledger["commission_count"] == 2
+    exec_ids = {row["exec_id"] for row in ledger["commissions"]}
+    assert exec_ids == {"exec-1", "exec-2"}

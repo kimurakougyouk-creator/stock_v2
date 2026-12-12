@@ -31,8 +31,10 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from ai_asset_platform.brokers.ibkr_commission_snapshot import (
+    DEFAULT_LEDGER_PATH as DEFAULT_COMMISSION_LEDGER_PATH,
     IbkrCommissionEvidence,
     IbkrPaperCommissionSnapshot,
+    persist_commission_ledger,
     preview_ibkr_paper_commission_snapshot,
 )
 from ai_asset_platform.brokers.ibkr_completed_order_evidence import (
@@ -673,6 +675,7 @@ def capture_broker_provenance_evidence_for_fill(
     max_attempts: int = DEFAULT_CAPTURE_MAX_ATTEMPTS,
     retry_interval_seconds: float = DEFAULT_CAPTURE_RETRY_INTERVAL_SECONDS,
     captured_evidence_path: Path = DEFAULT_CAPTURED_EVIDENCE_PATH,
+    commission_ledger_path: Path = DEFAULT_COMMISSION_LEDGER_PATH,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> BrokerProvenanceResult:
     """Durably capture broker-provenance evidence for ONE just-confirmed natural fill.
@@ -694,6 +697,19 @@ def capture_broker_provenance_evidence_for_fill(
     is ever fabricated: if a row never appears, the final verification
     below simply stays BLOCKED for this fill, exactly as it would without
     this function ever having run.
+
+    Every newly observed commission row is also merged into the local
+    accounting commission ledger (``persist_commission_ledger`` /
+    ``commission_ledger_path``) -- the ledger ``strategy_profitability_evidence``
+    reads for net-of-fee PnL -- so a future fee-aware close does not depend
+    on someone remembering to run the manual one-shot commission-snapshot
+    tool before IBKR's own commission report ages out, exactly as it did
+    for the 2026-11-27 AAPL fill. This merge is append-only, fails closed on
+    a genuine conflicting value for the same exec_id (never silently
+    overwritten), and a failure to merge is swallowed exactly like any other
+    best-effort capture failure here -- it never blocks order confirmation
+    or discards the row this function already persisted to
+    ``captured_evidence_path``.
 
     Read-only throughout; never creates, changes, cancels, retries, or
     transmits an order, and never contacts a Live endpoint. Never raises --
@@ -847,6 +863,23 @@ def capture_broker_provenance_evidence_for_fill(
             }
             _append_captured_evidence(captured_evidence_path, payload)
             persisted_signature[exec_id] = signature
+            if entry["commission"] is not None:
+                try:
+                    persist_commission_ledger(
+                        IbkrPaperCommissionSnapshot(
+                            connected=True,
+                            endpoint_port=None,
+                            commissions=(entry["commission"],),
+                        ),
+                        ledger_path=commission_ledger_path,
+                    )
+                except Exception:
+                    # Best-effort only -- a genuine conflicting ledger row,
+                    # or any other merge failure, must never discard the
+                    # captured-evidence row already persisted above, and
+                    # must never block order confirmation (this always
+                    # runs after the fill is already recorded).
+                    pass
 
         all_complete = all(_is_complete(collected[exec_id]) for exec_id in needed_exec_ids)
         if all_complete or attempt == max_attempts:
