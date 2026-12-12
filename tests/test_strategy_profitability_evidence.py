@@ -1078,6 +1078,65 @@ def test_mixed_strategy_source_sha_never_proves_one_version():
     assert result.live_ready is False
 
 
+def test_one_tickers_unresolvable_fx_does_not_block_another_tickers_clean_evidence():
+    """Regression test: a single historical fill with unresolvable FX evidence
+    (e.g. the real AAPL fill missing fx_to_account_rate) must not poison the
+    evidence for a completely different, fully-accounted ticker's closed
+    trades. Independently confirmed as a real defect (not a false alarm)
+    before this fix: the whole report previously collapsed to
+    closed_trade_count=0 / BLOCKED_ACCOUNTING_EVIDENCE whenever any one
+    ticker's fills were unresolvable, even though 9432.T's own fills here are
+    fully self-consistent in isolation.
+    """
+    records = [
+        _fill(
+            intent=_natural_intent(ticker="AAPL", side="BUY", shares=1),
+            side="BUY",
+            price=100.0,
+            ticker="AAPL",
+            shares=1,
+            currency="USD",
+            fx=None,
+        ),
+        _fill(
+            intent=_natural_intent(ticker="9432.T", side="BUY", shares=100),
+            side="BUY",
+            price=150.0,
+            exec_ids=["buy-1"],
+        ),
+        _fill(
+            intent=_natural_intent(
+                ticker="9432.T",
+                side="SELL",
+                shares=100,
+                bar_key="2026-09-02T10:00:00+09:00",
+            ),
+            side="SELL",
+            price=160.0,
+            exec_ids=["sell-1"],
+        ),
+    ]
+    result = build_strategy_profitability_evidence(
+        records,
+        account_currency="JPY",
+        commission_report=_commission_report(
+            _commission("buy-1", 5.0, "JPY"),
+            _commission("sell-1", 5.0, "JPY"),
+        ),
+    )
+
+    assert result.evidence_status in (
+        "NET_POSITIVE_AFTER_FEES",
+        "NET_NON_POSITIVE_AFTER_FEES",
+    )
+    assert result.closed_trade_count == 1
+    assert result.accounting_excluded_tickers == ("AAPL",)
+    assert result.accounting_excluded_fill_count == 1
+    assert "AAPL" in result.reason
+    assert result.strategy_source_sha is not None
+    assert result.strategy_parameters_sha is not None
+
+
 def test_module_contains_no_broker_mutation_api_calls():
     source_path = Path(__file__).parents[1] / "src" / "ai_asset_platform" / "reports" / "strategy_profitability_evidence.py"
     source = source_path.read_text(encoding="utf-8")

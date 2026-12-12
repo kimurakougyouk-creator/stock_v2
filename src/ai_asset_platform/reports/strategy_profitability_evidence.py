@@ -81,6 +81,8 @@ class StrategyProfitabilityEvidence:
     strategy_parameters_sha: str | None = None
     broker_provenance_verified: bool = False
     unattributed_recovery_fill_count: int = 0
+    accounting_excluded_fill_count: int = 0
+    accounting_excluded_tickers: tuple[str, ...] = ()
 
 
 def _load_jsonl(path: Path) -> list[dict]:
@@ -683,6 +685,54 @@ def _blocked_input_evidence(*, reason: str, account_currency: str) -> StrategyPr
     )
 
 
+def _exclude_tickers_with_unresolvable_accounting(
+    strategy_fills: list[dict],
+    *,
+    account_currency: str,
+) -> tuple[list[dict], tuple[str, ...], dict[str, str]]:
+    """Isolate each ticker's own accounting so one ticker's unresolved FX/cost
+    evidence can never block a different ticker's independently reconciled fills.
+
+    calculate_realized_trade_history keeps all running state (quantities,
+    average cost, fill currency) keyed by ticker and never reads another
+    ticker's state, so re-running it on one ticker's own fills in isolation
+    is exactly equivalent to running it on the combined list for that ticker.
+    This does not loosen fail-closed behavior for a ticker's own data; it
+    only stops cross-ticker contamination of the evidence report.
+    """
+    by_ticker: dict[str, list[dict]] = {}
+    order: list[str] = []
+    for record in strategy_fills:
+        ticker = str(record.get("ticker", "")).strip().upper()
+        if ticker not in by_ticker:
+            by_ticker[ticker] = []
+            order.append(ticker)
+        by_ticker[ticker].append(record)
+
+    excluded_tickers: list[str] = []
+    exclusion_reasons: dict[str, str] = {}
+    for ticker in order:
+        try:
+            calculate_realized_trade_history(
+                by_ticker[ticker],
+                account_currency=account_currency,
+            )
+        except MulticurrencyTradeHistoryError as exc:
+            excluded_tickers.append(ticker)
+            exclusion_reasons[ticker] = str(exc)
+
+    if not excluded_tickers:
+        return list(strategy_fills), (), {}
+
+    excluded_set = set(excluded_tickers)
+    accounted = [
+        record
+        for record in strategy_fills
+        if str(record.get("ticker", "")).strip().upper() not in excluded_set
+    ]
+    return accounted, tuple(excluded_tickers), exclusion_reasons
+
+
 def build_strategy_profitability_evidence(
     records: Iterable[dict],
     *,
@@ -724,10 +774,16 @@ def build_strategy_profitability_evidence(
             realized_trades=(),
         )
 
-    strategy_source_sha = _common_strategy_source_sha(strategy_fills)
-    strategy_parameters_sha = _common_strategy_parameters_sha(strategy_fills)
+    deduped_fill_count = len(strategy_fills)
+    strategy_fills, accounting_excluded_tickers, accounting_exclusion_reasons = (
+        _exclude_tickers_with_unresolvable_accounting(
+            strategy_fills,
+            account_currency=account,
+        )
+    )
+    accounting_excluded_fill_count = deduped_fill_count - len(strategy_fills)
 
-    if not strategy_fills:
+    if deduped_fill_count == 0:
         performance, health = _empty_metrics()
         return StrategyProfitabilityEvidence(
             evidence_status="NO_NATURAL_STRATEGY_FILLS",
@@ -746,6 +802,33 @@ def build_strategy_profitability_evidence(
             realized_trades=(),
         )
 
+    if accounting_excluded_tickers and not strategy_fills:
+        performance, health = _empty_metrics()
+        return StrategyProfitabilityEvidence(
+            evidence_status="BLOCKED_ACCOUNTING_EVIDENCE",
+            gross_result="UNKNOWN",
+            reason=(
+                "Every natural strategy fill has unresolvable accounting evidence: "
+                + "; ".join(
+                    f"{ticker}: {accounting_exclusion_reasons[ticker]}"
+                    for ticker in accounting_excluded_tickers
+                )
+            ),
+            account_currency=account,
+            strategy_fill_count=0,
+            closed_trade_count=0,
+            excluded_ibkr_fill_count=excluded,
+            unattributed_recovery_fill_count=unattributed_recovery_fill_count,
+            accounting_excluded_fill_count=accounting_excluded_fill_count,
+            accounting_excluded_tickers=accounting_excluded_tickers,
+            gross_performance=performance,
+            performance_health=health,
+            realized_trades=(),
+        )
+
+    strategy_source_sha = _common_strategy_source_sha(strategy_fills)
+    strategy_parameters_sha = _common_strategy_parameters_sha(strategy_fills)
+
     try:
         realized = calculate_realized_trade_history(
             strategy_fills,
@@ -762,6 +845,8 @@ def build_strategy_profitability_evidence(
             closed_trade_count=0,
             excluded_ibkr_fill_count=excluded,
             unattributed_recovery_fill_count=unattributed_recovery_fill_count,
+            accounting_excluded_fill_count=accounting_excluded_fill_count,
+            accounting_excluded_tickers=accounting_excluded_tickers,
             gross_performance=performance,
             performance_health=health,
             realized_trades=(),
@@ -786,6 +871,8 @@ def build_strategy_profitability_evidence(
             closed_trade_count=0,
             excluded_ibkr_fill_count=excluded,
             unattributed_recovery_fill_count=unattributed_recovery_fill_count,
+            accounting_excluded_fill_count=accounting_excluded_fill_count,
+            accounting_excluded_tickers=accounting_excluded_tickers,
             gross_performance=performance_record,
             performance_health=health_record,
             realized_trades=(),
@@ -810,6 +897,8 @@ def build_strategy_profitability_evidence(
             closed_trade_count=len(realized),
             excluded_ibkr_fill_count=excluded,
             unattributed_recovery_fill_count=unattributed_recovery_fill_count,
+            accounting_excluded_fill_count=accounting_excluded_fill_count,
+            accounting_excluded_tickers=accounting_excluded_tickers,
             gross_performance=performance_record,
             performance_health=health_record,
             realized_trades=tuple(trade.as_record() for trade in realized),
@@ -835,6 +924,8 @@ def build_strategy_profitability_evidence(
             closed_trade_count=len(realized),
             excluded_ibkr_fill_count=excluded,
             unattributed_recovery_fill_count=unattributed_recovery_fill_count,
+            accounting_excluded_fill_count=accounting_excluded_fill_count,
+            accounting_excluded_tickers=accounting_excluded_tickers,
             gross_performance=performance_record,
             performance_health=health_record,
             realized_trades=tuple(trade.as_record() for trade in realized),
@@ -853,6 +944,8 @@ def build_strategy_profitability_evidence(
             closed_trade_count=len(realized),
             excluded_ibkr_fill_count=excluded,
             unattributed_recovery_fill_count=unattributed_recovery_fill_count,
+            accounting_excluded_fill_count=accounting_excluded_fill_count,
+            accounting_excluded_tickers=accounting_excluded_tickers,
             gross_performance=performance_record,
             performance_health=health_record,
             realized_trades=tuple(trade.as_record() for trade in realized),
@@ -861,6 +954,15 @@ def build_strategy_profitability_evidence(
     net_performance = calculate_performance(net_pnls)
     net_record = _json_safe_performance(net_performance)
     net_positive = net_performance.net_profit > 0
+    exclusion_note = (
+        " Excluded from this evaluation (unresolvable accounting, not hidden): "
+        + "; ".join(
+            f"{ticker}: {accounting_exclusion_reasons[ticker]}"
+            for ticker in accounting_excluded_tickers
+        )
+        if accounting_excluded_tickers
+        else ""
+    )
     return StrategyProfitabilityEvidence(
         evidence_status=(
             "NET_POSITIVE_AFTER_FEES"
@@ -874,6 +976,7 @@ def build_strategy_profitability_evidence(
                 "evidence; net realized PnL includes buy and sell commissions in account currency. "
                 "An independent broker-provenance check has confirmed every exec_id against a live "
                 "Paper broker query."
+                + exclusion_note
             )
             if broker_provenance_verified
             else (
@@ -881,6 +984,7 @@ def build_strategy_profitability_evidence(
                 "evidence; net realized PnL includes buy and sell commissions in account currency. "
                 "The local raw fill/commission ledgers are not yet authenticated against an "
                 "independent broker provenance source, so promotion remains fail-closed."
+                + exclusion_note
             )
         ),
         account_currency=account,
@@ -905,6 +1009,8 @@ def build_strategy_profitability_evidence(
         # derived from local evidence alone.
         broker_provenance_verified=bool(broker_provenance_verified),
         unattributed_recovery_fill_count=unattributed_recovery_fill_count,
+        accounting_excluded_fill_count=accounting_excluded_fill_count,
+        accounting_excluded_tickers=accounting_excluded_tickers,
     )
 
 
