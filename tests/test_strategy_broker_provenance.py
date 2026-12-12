@@ -1220,6 +1220,56 @@ def test_capture_persists_a_changed_commission_value_not_just_its_presence(
     assert saved_rows[1]["commission"]["commission"] == 81.0
 
 
+def test_capture_syncs_the_final_corrected_commission_value_to_the_ledger_not_the_preliminary_one(
+    tmp_path, monkeypatch
+):
+    # Self-review finding before requesting Codex review on PR #386: if the
+    # ledger sync ran per-attempt (like the captured_evidence_path append
+    # above), the preliminary 80.0 would be written to the ledger first,
+    # then the corrected 81.0 would collide with it under
+    # persist_commission_ledger's own fail-closed same-exec_id conflict
+    # check -- permanently discarding the correction and leaving net PnL
+    # silently wrong, not merely incomplete. The ledger sync must use only
+    # the FINAL value observed once this call's retries are done.
+    captured_path = tmp_path / "captured.jsonl"
+    ledger_path = tmp_path / "commission_ledger.json"
+    execution_row = _execution()
+    attempts = {"count": 0}
+
+    def fake_commission(timeout):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return _commission_snapshot(_commission(commission=80.0))
+        return _commission_snapshot(_commission(commission=81.0))
+
+    monkeypatch.setattr(
+        provenance_module,
+        "preview_ibkr_paper_execution_snapshot",
+        lambda timeout: _execution_snapshot(execution_row),
+    )
+    monkeypatch.setattr(provenance_module, "preview_ibkr_paper_commission_snapshot", fake_commission)
+    monkeypatch.setattr(
+        provenance_module,
+        "preview_ibkr_paper_completed_orders",
+        lambda timeout: _completed_order_snapshot(),
+    )
+
+    capture_broker_provenance_evidence_for_fill(
+        _fill(),
+        local_commission_report=_local_commission_report(_local_commission()),
+        account_currency="JPY",
+        max_attempts=2,
+        retry_interval_seconds=0.0,
+        captured_evidence_path=captured_path,
+        commission_ledger_path=ledger_path,
+        sleep_fn=lambda _seconds: None,
+    )
+
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert ledger["commission_count"] == 1
+    assert ledger["commissions"][0]["commission"] == 81.0
+
+
 def test_capture_persists_execution_row_even_if_a_later_attempt_raises(tmp_path, monkeypatch):
     # Codex P2 finding on PR #381: evidence already observed must be durable
     # before the next, potentially-failing collector call -- not held only in

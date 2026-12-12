@@ -698,18 +698,19 @@ def capture_broker_provenance_evidence_for_fill(
     below simply stays BLOCKED for this fill, exactly as it would without
     this function ever having run.
 
-    Every newly observed commission row is also merged into the local
-    accounting commission ledger (``persist_commission_ledger`` /
-    ``commission_ledger_path``) -- the ledger ``strategy_profitability_evidence``
-    reads for net-of-fee PnL -- so a future fee-aware close does not depend
-    on someone remembering to run the manual one-shot commission-snapshot
-    tool before IBKR's own commission report ages out, exactly as it did
-    for the 2026-11-27 AAPL fill. This merge is append-only, fails closed on
-    a genuine conflicting value for the same exec_id (never silently
-    overwritten), and a failure to merge is swallowed exactly like any other
-    best-effort capture failure here -- it never blocks order confirmation
-    or discards the row this function already persisted to
-    ``captured_evidence_path``.
+    Once this call's retries settle, each exec_id's FINAL observed
+    commission row (not any earlier, possibly-preliminary value from an
+    earlier attempt) is merged into the local accounting commission ledger
+    (``persist_commission_ledger`` / ``commission_ledger_path``) -- the
+    ledger ``strategy_profitability_evidence`` reads for net-of-fee PnL --
+    so a future fee-aware close does not depend on someone remembering to
+    run the manual one-shot commission-snapshot tool before IBKR's own
+    commission report ages out, exactly as it did for the 2026-11-27 AAPL
+    fill. This merge is append-only, fails closed on a genuine conflicting
+    value for the same exec_id (never silently overwritten), and a failure
+    to merge is swallowed exactly like any other best-effort capture
+    failure here -- it never blocks order confirmation or discards the row
+    this function already persisted to ``captured_evidence_path``.
 
     Read-only throughout; never creates, changes, cancels, retries, or
     transmits an order, and never contacts a Live endpoint. Never raises --
@@ -863,28 +864,43 @@ def capture_broker_provenance_evidence_for_fill(
             }
             _append_captured_evidence(captured_evidence_path, payload)
             persisted_signature[exec_id] = signature
-            if entry["commission"] is not None:
-                try:
-                    persist_commission_ledger(
-                        IbkrPaperCommissionSnapshot(
-                            connected=True,
-                            endpoint_port=None,
-                            commissions=(entry["commission"],),
-                        ),
-                        ledger_path=commission_ledger_path,
-                    )
-                except Exception:
-                    # Best-effort only -- a genuine conflicting ledger row,
-                    # or any other merge failure, must never discard the
-                    # captured-evidence row already persisted above, and
-                    # must never block order confirmation (this always
-                    # runs after the fill is already recorded).
-                    pass
 
         all_complete = all(_is_complete(collected[exec_id]) for exec_id in needed_exec_ids)
         if all_complete or attempt == max_attempts:
             break
         sleep_fn(retry_interval_seconds)
+
+    # Sync commission into the accounting ledger exactly once, using each
+    # exec_id's FINAL observed value -- not per-attempt. IBKR's commission
+    # report can arrive as a preliminary value that a later attempt
+    # corrects (see test_capture_persists_a_changed_commission_value_not_
+    # just_its_presence); persisting per-attempt would write the
+    # preliminary value first and then have the ledger's own fail-closed
+    # conflict detection permanently reject the correction, leaving net
+    # PnL silently wrong instead of merely incomplete.
+    for exec_id in needed_exec_ids:
+        commission_row = collected[exec_id]["commission"]
+        if commission_row is None:
+            continue
+        try:
+            persist_commission_ledger(
+                IbkrPaperCommissionSnapshot(
+                    connected=True,
+                    endpoint_port=None,
+                    commissions=(commission_row,),
+                ),
+                ledger_path=commission_ledger_path,
+            )
+        except Exception:
+            # Best-effort only -- a genuine conflicting ledger row, or any
+            # other merge failure, must never discard the captured-evidence
+            # row already persisted above, and must never block order
+            # confirmation (this always runs after the fill is already
+            # recorded). A conflict here means the ledger disagrees with
+            # this exec_id's final commission and needs manual review --
+            # exactly as fail-closed as persist_commission_ledger already
+            # is for the manual ibkr_commission_evidence_once.sh path.
+            pass
 
     assert execution_snapshot is not None
     assert commission_snapshot is not None
