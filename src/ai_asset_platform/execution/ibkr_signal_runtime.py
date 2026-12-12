@@ -276,7 +276,59 @@ def _broker_exec_fills(result: object | None) -> list[dict]:
     return fills
 
 
-def _best_effort_capture_broker_provenance_evidence(recorded_fill: dict) -> None:
+def _local_ledger_gap_exec_ids(recorded_fill: dict) -> set[str]:
+    return {
+        str(row.get("exec_id", "")).strip()
+        for row in list(recorded_fill.get("broker_exec_fills") or [])
+        if isinstance(row, dict) and str(row.get("exec_id", "")).strip()
+    }
+
+
+def _blockers_indicate_a_transient_local_ledger_gap(
+    blockers: tuple[str, ...], recorded_fill: dict
+) -> bool:
+    """True only if every blocker is explainable by the commission ledger
+    not yet having this fill's own exec_id(s) -- the one failure mode a
+    retry of the whole capture call can actually fix. Any other blocker
+    (a genuine broker-identity mismatch, a missing broker execution, a
+    timestamp skew, ...) means retrying would just repeat the same
+    outcome, so this deliberately does not retry on every `verified is
+    False` -- only on this one recoverable shape, so a non-recoverable
+    fill is never retried for no reason.
+
+    Covers both of the two shapes verify_broker_provenance_for_strategy_fills
+    can report for this: a per-exec_id "has no local commission ledger
+    entry to cross-check" blocker when some local commission report
+    exists but is missing this exec_id, and a single blanket "local
+    commission ledger is unreadable" blocker when local_commission_report
+    is None entirely (e.g. DEFAULT_COMMISSION_REPORT_PATH did not exist
+    yet, or the earlier read in this same call raced the ledger's own
+    first-ever creation) -- both mean the same thing: the ledger does not
+    yet reflect this fill, not that it never will.
+    """
+    if not blockers:
+        return False
+    exec_ids = _local_ledger_gap_exec_ids(recorded_fill)
+    if not exec_ids:
+        return False
+    return all(
+        "local commission ledger is unreadable" in blocker
+        or any(
+            f"exec_id={exec_id} has no local commission ledger entry to cross-check"
+            in blocker
+            for exec_id in exec_ids
+        )
+        for blocker in blockers
+    )
+
+
+def _best_effort_capture_broker_provenance_evidence(
+    recorded_fill: dict,
+    *,
+    max_attempts: int = 3,
+    retry_interval_seconds: float = 0.5,
+    sleep_fn=time.sleep,
+) -> None:
     """Durably capture this fill's broker evidence before it can be lost.
 
     Runs synchronously, right after the fill is already confirmed and
@@ -287,6 +339,29 @@ def _best_effort_capture_broker_provenance_evidence(recorded_fill: dict) -> None
     this must run now rather than being deferred to a later, manually
     triggered check.
 
+    This is the only place in the real runtime that calls
+    ``capture_broker_provenance_evidence_for_fill`` for a natural fill --
+    there is no separate monitor that retries a fill's capture later, so a
+    transient failure here (most notably: the accounting commission
+    ledger's own write lock still held by a concurrent writer, such as the
+    manual ``ibkr_commission_evidence_once.sh`` one-shot, for longer than
+    that lock's own bounded retry) would otherwise be lost for good, not
+    merely delayed. ``capture_broker_provenance_evidence_for_fill`` is
+    idempotent and safe to call again (it seeds from whatever was already
+    captured), so a short bounded retry of the whole call gives that kind
+    of transient contention a real chance to clear within this one
+    synchronous post-fill window.
+
+    The retry is deliberately gated on
+    ``_blockers_indicate_a_transient_local_ledger_gap`` rather than on
+    ``not result.verified`` by itself: the inner capture call already has
+    its own bounded wait for broker evidence to arrive (up to
+    ``DEFAULT_CAPTURE_MAX_ATTEMPTS`` x ``DEFAULT_CAPTURE_RETRY_INTERVAL_SECONDS``,
+    60s by default), so blindly retrying the WHOLE call on any unverified
+    result could triple that worst case for a fill that is unverified for
+    a genuine, non-recoverable reason (a real broker-identity mismatch, a
+    missing execution, a timestamp skew) that a retry can never fix.
+
     Never raises and never blocks order confirmation: this always runs
     after ``record_confirmed_fill`` has already durably recorded the fill,
     so a capture failure here can only mean this fill's broker-provenance
@@ -294,13 +369,21 @@ def _best_effort_capture_broker_provenance_evidence(recorded_fill: dict) -> None
     corrupted order record, and never a fabricated evidence row.
     """
     try:
-        try:
-            local_commission_report = _load_json_object(DEFAULT_COMMISSION_REPORT_PATH)
-        except Exception:
-            local_commission_report = None
-        capture_broker_provenance_evidence_for_fill(
-            recorded_fill, local_commission_report=local_commission_report
-        )
+        for attempt in range(1, max_attempts + 1):
+            try:
+                local_commission_report = _load_json_object(DEFAULT_COMMISSION_REPORT_PATH)
+            except Exception:
+                local_commission_report = None
+            result = capture_broker_provenance_evidence_for_fill(
+                recorded_fill, local_commission_report=local_commission_report
+            )
+            if result.verified or attempt == max_attempts:
+                return
+            if not _blockers_indicate_a_transient_local_ledger_gap(
+                result.blockers, recorded_fill
+            ):
+                return
+            sleep_fn(retry_interval_seconds)
     except Exception:
         return
 

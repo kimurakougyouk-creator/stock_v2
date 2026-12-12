@@ -1512,6 +1512,52 @@ def test_capture_persists_a_new_commission_row_into_the_accounting_ledger(
     assert ledger["live_order_sent"] is False
 
 
+def test_capture_verifies_against_the_freshly_written_ledger_not_a_stale_local_report(
+    tmp_path, monkeypatch
+):
+    # Codex finding on PR #386: local_commission_report, as the real
+    # caller (ibkr_signal_runtime._best_effort_capture_broker_provenance_evidence)
+    # supplies it, is loaded from commission_ledger_path BEFORE this call
+    # even starts -- i.e. before this call's own ledger write below has
+    # happened. Verifying against that stale copy would make even a
+    # perfectly successful ledger sync look unverified, because the
+    # pre-write snapshot still has no entry for this exec_id at all. This
+    # reproduces exactly that: the caller passes an empty local
+    # commission report (as if it had been loaded moments before this
+    # exec_id's row existed anywhere), and the fill must still verify as
+    # True because the ledger is re-read fresh after a successful write.
+    captured_path = tmp_path / "captured.jsonl"
+    ledger_path = tmp_path / "commission_ledger.json"
+    execution_row = _execution()
+    commission_row = _commission()
+
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_execution_snapshot",
+        lambda timeout: _execution_snapshot(execution_row),
+    )
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_commission_snapshot",
+        lambda timeout: _commission_snapshot(commission_row),
+    )
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_completed_orders",
+        lambda timeout: _completed_order_snapshot(_completed_order()),
+    )
+
+    result = capture_broker_provenance_evidence_for_fill(
+        _fill(),
+        local_commission_report=_local_commission_report(),  # empty: no rows yet
+        account_currency="JPY",
+        max_attempts=1,
+        retry_interval_seconds=0.0,
+        captured_evidence_path=captured_path,
+        commission_ledger_path=ledger_path,
+        sleep_fn=lambda _seconds: None,
+    )
+
+    assert result.verified is True, result.blockers
+
+
 def test_capture_never_raises_when_ledger_already_has_a_conflicting_row(
     tmp_path, monkeypatch
 ):
@@ -1570,7 +1616,18 @@ def test_capture_never_raises_when_ledger_already_has_a_conflicting_row(
         sleep_fn=lambda _seconds: None,
     )
 
-    assert result.verified is True
+    # Codex finding on PR #386: this fill's accounting evidence must come
+    # back as genuinely UNCONFIRMED, not falsely "verified" -- the ledger
+    # really does still disagree with the broker (999.0 vs the broker's
+    # 80.0) after the merge correctly refused to overwrite it, and
+    # verification now re-reads that real, current ledger state instead
+    # of trusting a stale local_commission_report passed in before this
+    # call started.
+    assert result.verified is False
+    assert any(
+        "broker commission amount does not match the local commission ledger" in blocker
+        for blocker in result.blockers
+    )
     # The conflicting ledger row must survive untouched, not be clobbered.
     assert ledger_path.read_text(encoding="utf-8") == before
     # The captured-evidence row (a separate, independent store) must still

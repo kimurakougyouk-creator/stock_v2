@@ -908,6 +908,25 @@ def capture_broker_provenance_evidence_for_fill(
             # ibkr_commission_evidence_once.sh path.
             pass
 
+    # Codex finding on PR #386: local_commission_report, as passed in by
+    # the caller, is a snapshot taken BEFORE this call -- from the exact
+    # same file this call may have just written to above. Verifying
+    # against that stale copy means a successful write here would still
+    # show up as "no local commission ledger entry to cross-check" below,
+    # falsely reporting this fill as unverified even though the ledger now
+    # genuinely agrees with the broker. Re-reading the ledger fresh makes
+    # a successful sync verify correctly; if the sync instead failed (or
+    # this reload itself fails), the ledger still lacks this exec_id, so
+    # the existing missing-entry blocker below correctly reports this
+    # fill's accounting evidence as unconfirmed -- not silently papered
+    # over, and not fabricated either.
+    try:
+        fresh_local_commission_report = _load_json_object(commission_ledger_path)
+    except StrategyProfitabilityEvidenceError:
+        fresh_local_commission_report = None
+    if fresh_local_commission_report is not None:
+        local_commission_report = fresh_local_commission_report
+
     assert execution_snapshot is not None
     assert commission_snapshot is not None
     assert completed_order_snapshot is not None
