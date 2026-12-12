@@ -87,6 +87,8 @@ def _report() -> dict:
         "fee_aware": True,
         "broker_provenance_verified": True,
         "unattributed_recovery_fill_count": 0,
+        "accounting_excluded_fill_count": 0,
+        "accounting_excluded_tickers": [],
         "closed_trade_count": 3,
         "net_realized_pnl": 300.0,
         "net_performance": {
@@ -471,32 +473,31 @@ def test_enabled_policy_requires_all_mandatory_numeric_thresholds(tmp_path: Path
         raise AssertionError("enabled policy must fail closed when thresholds are missing")
 
 
-def test_one_unresolvable_ticker_does_not_block_final_promotion_pass_for_clean_ticker():
-    """End-to-end integration, not just the evidence layer in isolation: a
-    real unresolvable fill (AAPL, missing fx_to_account_rate) coexists with
-    three real clean 9432.T round trips, run through the actual
-    build_strategy_profitability_evidence() + evidence_record() +
-    evaluate_strategy_promotion() chain used by strategy_promotion_policy.py
-    main(). This proves the fix in this PR actually reaches
-    PROMOTION_POLICY_PASS, not merely that the evidence dataclass looks
-    reasonable on its own.
+def _build_clean_and_excluded_scenario(*, include_unresolvable_aapl_fill: bool):
+    """Shared fixture: three real clean 9432.T round trips, optionally
+    alongside one real unresolvable AAPL fill (missing fx_to_account_rate),
+    run through the actual build_strategy_profitability_evidence() +
+    evidence_record() + evaluate_strategy_promotion() chain used by
+    strategy_promotion_policy.py main().
     """
     strategy_source_sha = "b" * 40
     strategy_parameters_sha = "1" * 64
 
-    records = [
-        _fill(
-            intent=_natural_intent(ticker="AAPL", side="BUY", shares=1),
-            side="BUY",
-            price=100.0,
-            ticker="AAPL",
-            shares=1,
-            currency="USD",
-            fx=None,
-            strategy_source_sha=strategy_source_sha,
-            strategy_parameters_sha=strategy_parameters_sha,
-        ),
-    ]
+    records = []
+    if include_unresolvable_aapl_fill:
+        records.append(
+            _fill(
+                intent=_natural_intent(ticker="AAPL", side="BUY", shares=1),
+                side="BUY",
+                price=100.0,
+                ticker="AAPL",
+                shares=1,
+                currency="USD",
+                fx=None,
+                strategy_source_sha=strategy_source_sha,
+                strategy_parameters_sha=strategy_parameters_sha,
+            ),
+        )
     for day in range(3):
         buy_day = 1 + day * 2
         sell_day = buy_day + 1
@@ -544,7 +545,10 @@ def test_one_unresolvable_ticker_does_not_block_final_promotion_pass_for_clean_t
         commission_report=commissions,
         broker_provenance_verified=True,
     )
-    assert result.accounting_excluded_tickers == ("AAPL",)
+    if include_unresolvable_aapl_fill:
+        assert result.accounting_excluded_tickers == ("AAPL",)
+    else:
+        assert result.accounting_excluded_tickers == ()
     assert result.closed_trade_count == 3
     assert result.strategy_source_sha == strategy_source_sha
     assert result.strategy_parameters_sha == strategy_parameters_sha
@@ -576,6 +580,45 @@ def test_one_unresolvable_ticker_does_not_block_final_promotion_pass_for_clean_t
         source_sha=source_sha,
         now=datetime(2026, 9, 10, 1, 0, tzinfo=timezone.utc),
     )
+    return result, decision
+
+
+def test_unresolvable_ticker_blocks_final_promotion_pass_even_for_an_otherwise_clean_ticker():
+    """End-to-end integration, not just the evidence layer in isolation: a
+    real unresolvable fill (AAPL, missing fx_to_account_rate) coexists with
+    three real clean 9432.T round trips, run through the actual
+    build_strategy_profitability_evidence() + evidence_record() +
+    evaluate_strategy_promotion() chain used by strategy_promotion_policy.py
+    main(). Per-ticker isolation in the evidence layer keeps the *report*
+    honest (9432.T's own numbers are not corrupted by AAPL's problem), but
+    the formal PROMOTION_POLICY_PASS decision must still refuse to pass
+    while ANY fill anywhere was excluded for unresolvable accounting --
+    excluding a problem ticker from the report must never be mistaken for
+    having resolved it.
+    """
+    result, decision = _build_clean_and_excluded_scenario(
+        include_unresolvable_aapl_fill=True
+    )
+    assert result.accounting_excluded_tickers == ("AAPL",)
+
+    assert decision.status == "PROMOTION_POLICY_BLOCKED", decision.blockers
+    assert decision.promotion_policy_passed is False
+    assert decision.normal_live_strategy_deployment_allowed is False
+    assert any(
+        "accounting_excluded_fill_count" in blocker for blocker in decision.blockers
+    )
+
+
+def test_no_exclusion_and_all_conditions_met_reaches_final_promotion_pass():
+    """Same real end-to-end chain as above, minus the unresolvable AAPL
+    fill: with accounting_excluded_fill_count == 0 and every other policy
+    condition satisfied, PROMOTION_POLICY_PASS must still be reachable --
+    the new exclusion blocker must not itself become an unconditional block.
+    """
+    result, decision = _build_clean_and_excluded_scenario(
+        include_unresolvable_aapl_fill=False
+    )
+    assert result.accounting_excluded_tickers == ()
 
     assert decision.status == "PROMOTION_POLICY_PASS", decision.blockers
     assert decision.promotion_policy_passed is True

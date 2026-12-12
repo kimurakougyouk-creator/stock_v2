@@ -428,6 +428,28 @@ def evaluate_strategy_promotion(
             blockers.append(
                 "unattributed broker-recovery fills exist; natural strategy performance may be incomplete"
             )
+        accounting_excluded_fill_count = _exact_int(
+            profitability_report.get("accounting_excluded_fill_count"),
+            field="accounting_excluded_fill_count",
+            minimum=0,
+        )
+        if accounting_excluded_fill_count != 0:
+            # The evidence layer deliberately isolates one ticker's unresolved
+            # accounting so it never corrupts a different ticker's otherwise
+            # reconciled numbers (see strategy_profitability_evidence.py's
+            # per-ticker isolation). That isolation exists to keep the report
+            # honest, not to make an unresolved-accounting fleet eligible for
+            # a formal promotion PASS: as long as ANY fill was excluded for
+            # unresolvable accounting, something real remains unresolved, and
+            # PASS must wait until it is actually fixed or the fleet no
+            # longer produces it -- never silently granted around it.
+            excluded_tickers = profitability_report.get("accounting_excluded_tickers")
+            blockers.append(
+                "accounting_excluded_fill_count is non-zero "
+                f"({accounting_excluded_fill_count} fill(s), tickers="
+                f"{excluded_tickers!r}); unresolved accounting evidence exists "
+                "and must be resolved before PROMOTION_POLICY_PASS"
+            )
     except StrategyPromotionPolicyError as exc:
         blockers.append(str(exc))
 

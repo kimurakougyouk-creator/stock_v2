@@ -1712,7 +1712,7 @@ def test_capture_merges_a_second_fills_commission_without_losing_the_first(
     assert exec_ids == {"exec-1", "exec-2"}
 
 
-def test_one_tickers_unverifiable_broker_evidence_does_not_block_another_tickers_pass(
+def test_real_verification_chain_matches_scope_but_exclusion_still_blocks_promotion(
     tmp_path, monkeypatch
 ):
     """Full real chain, no shortcuts: writes real order-log/commission-ledger
@@ -1727,15 +1727,22 @@ def test_one_tickers_unverifiable_broker_evidence_does_not_block_another_tickers
     AAPL's local fill is missing fx_to_account_rate, so it independently
     fails BOTH the accounting layer (PR #387's first fix) AND the broker
     provenance layer on its own (a foreign-currency fill must have its local
-    FX rate independently matched against broker evidence). Before this
-    fix, verify_broker_provenance_for_strategy_fills's blockers list is
-    shared across all fills, so AAPL's one provenance failure would have
-    forced broker_provenance_verified=False for 9432.T's fully verifiable
-    trades too, blocking PROMOTION_POLICY_PASS no matter how clean 9432.T's
-    own evidence was. audit_strategy_profitability_evidence_with_broker_provenance
+    FX rate independently matched against broker evidence). Before the
+    scope-matching fix, verify_broker_provenance_for_strategy_fills's
+    blockers list was shared across all fills, so AAPL's one provenance
+    failure would have forced broker_provenance_verified=False for 9432.T's
+    fully verifiable trades too. audit_strategy_profitability_evidence_with_broker_provenance
     now excludes the same ticker(s) build_strategy_profitability_evidence
-    itself excludes before requesting provenance, so the verification target
-    matches the evaluation target.
+    itself excludes before requesting provenance, so the verification
+    target matches the evaluation target, and 9432.T's own evidence is
+    genuinely, correctly verified (provenance.verified is True, computed for
+    real, not hardcoded).
+
+    That correct, matching verification is NOT, by itself, enough to reach
+    PROMOTION_POLICY_PASS: evaluate_strategy_promotion separately refuses to
+    pass while accounting_excluded_fill_count is non-zero anywhere, because
+    excluding AAPL from the report is how the report stays honest about a
+    real unresolved problem -- it is not how that problem gets resolved.
     """
     strategy_source_sha = "b" * 40
     strategy_parameters_sha = "2" * 64
@@ -1924,6 +1931,15 @@ def test_one_tickers_unverifiable_broker_evidence_does_not_block_another_tickers
         now=datetime(2026, 9, 10, 1, 0, tzinfo=timezone.utc),
     )
 
-    assert decision.status == "PROMOTION_POLICY_PASS", decision.blockers
-    assert decision.promotion_policy_passed is True
+    # The real verification chain above proves 9432.T's own broker evidence
+    # is genuinely verified and matches the evaluation target -- but AAPL's
+    # fill remains excluded for unresolvable accounting, and
+    # evaluate_strategy_promotion must still refuse PROMOTION_POLICY_PASS
+    # while that exclusion exists anywhere, regardless of how clean 9432.T
+    # is on its own.
+    assert decision.status == "PROMOTION_POLICY_BLOCKED", decision.blockers
+    assert decision.promotion_policy_passed is False
+    assert any(
+        "accounting_excluded_fill_count" in blocker for blocker in decision.blockers
+    )
     assert decision.normal_live_strategy_deployment_allowed is False
