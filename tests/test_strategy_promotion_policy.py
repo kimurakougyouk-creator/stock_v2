@@ -13,6 +13,16 @@ from ai_asset_platform.reports.strategy_promotion_policy import (
     load_strategy_promotion_policy,
     persist_blocked_strategy_promotion_failure,
 )
+from ai_asset_platform.reports.strategy_profitability_evidence import (
+    build_strategy_profitability_evidence,
+    evidence_record,
+)
+from tests.test_strategy_profitability_evidence import (
+    _commission,
+    _commission_report,
+    _fill,
+    _natural_intent,
+)
 
 
 SOURCE_SHA = "a" * 40
@@ -459,6 +469,118 @@ def test_enabled_policy_requires_all_mandatory_numeric_thresholds(tmp_path: Path
         assert "minimum_closed_trades" in str(exc)
     else:
         raise AssertionError("enabled policy must fail closed when thresholds are missing")
+
+
+def test_one_unresolvable_ticker_does_not_block_final_promotion_pass_for_clean_ticker():
+    """End-to-end integration, not just the evidence layer in isolation: a
+    real unresolvable fill (AAPL, missing fx_to_account_rate) coexists with
+    three real clean 9432.T round trips, run through the actual
+    build_strategy_profitability_evidence() + evidence_record() +
+    evaluate_strategy_promotion() chain used by strategy_promotion_policy.py
+    main(). This proves the fix in this PR actually reaches
+    PROMOTION_POLICY_PASS, not merely that the evidence dataclass looks
+    reasonable on its own.
+    """
+    strategy_source_sha = "b" * 40
+    strategy_parameters_sha = "1" * 64
+
+    records = [
+        _fill(
+            intent=_natural_intent(ticker="AAPL", side="BUY", shares=1),
+            side="BUY",
+            price=100.0,
+            ticker="AAPL",
+            shares=1,
+            currency="USD",
+            fx=None,
+            strategy_source_sha=strategy_source_sha,
+            strategy_parameters_sha=strategy_parameters_sha,
+        ),
+    ]
+    for day in range(3):
+        buy_day = 1 + day * 2
+        sell_day = buy_day + 1
+        records.append(
+            _fill(
+                intent=_natural_intent(
+                    ticker="9432.T",
+                    side="BUY",
+                    shares=100,
+                    bar_key=f"2026-09-{buy_day:02d}T10:00:00+09:00",
+                ),
+                side="BUY",
+                price=150.0,
+                exec_ids=[f"buy-{day}"],
+                strategy_source_sha=strategy_source_sha,
+                strategy_parameters_sha=strategy_parameters_sha,
+            )
+        )
+        records[-1]["created_at"] = f"2026-09-{buy_day:02d}T10:00:00+09:00"
+        records.append(
+            _fill(
+                intent=_natural_intent(
+                    ticker="9432.T",
+                    side="SELL",
+                    shares=100,
+                    bar_key=f"2026-09-{sell_day:02d}T10:00:00+09:00",
+                ),
+                side="SELL",
+                price=160.0,
+                exec_ids=[f"sell-{day}"],
+                strategy_source_sha=strategy_source_sha,
+                strategy_parameters_sha=strategy_parameters_sha,
+            )
+        )
+        records[-1]["created_at"] = f"2026-09-{sell_day:02d}T10:00:00+09:00"
+
+    commissions = _commission_report(
+        *[_commission(f"buy-{day}", 5.0, "JPY") for day in range(3)],
+        *[_commission(f"sell-{day}", 5.0, "JPY") for day in range(3)],
+    )
+
+    result = build_strategy_profitability_evidence(
+        records,
+        account_currency="JPY",
+        commission_report=commissions,
+        broker_provenance_verified=True,
+    )
+    assert result.accounting_excluded_tickers == ("AAPL",)
+    assert result.closed_trade_count == 3
+    assert result.strategy_source_sha == strategy_source_sha
+    assert result.strategy_parameters_sha == strategy_parameters_sha
+
+    source_sha = "a" * 40
+    profitability = evidence_record(
+        result,
+        source_sha=source_sha,
+        generated_at=datetime(2026, 9, 10, 0, 0, tzinfo=timezone.utc),
+        broker_connection_used=True,
+    )
+
+    policy = StrategyPromotionPolicy(
+        schema_version=1,
+        policy_version="integration-test-v1",
+        enabled=True,
+        strategy_source_sha=strategy_source_sha,
+        strategy_parameters_sha=strategy_parameters_sha,
+        minimum_closed_trades=3,
+        minimum_net_profit_account_currency=1.0,
+        maximum_drawdown_account_currency=1_000_000.0,
+        minimum_observation_span_seconds=1,
+        maximum_evidence_age_seconds=365 * 24 * 60 * 60,
+    )
+
+    decision = evaluate_strategy_promotion(
+        profitability,
+        policy,
+        source_sha=source_sha,
+        now=datetime(2026, 9, 10, 1, 0, tzinfo=timezone.utc),
+    )
+
+    assert decision.status == "PROMOTION_POLICY_PASS", decision.blockers
+    assert decision.promotion_policy_passed is True
+    assert decision.normal_live_strategy_deployment_allowed is False
+    assert decision.observed_closed_trades == 3
 
 
 def test_module_contains_no_broker_mutation_api_calls():

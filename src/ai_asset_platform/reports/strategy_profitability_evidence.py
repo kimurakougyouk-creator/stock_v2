@@ -1050,9 +1050,18 @@ def evidence_record(
                 "source_sha is not an exact 40-character lowercase SHA"
             )
     generated = (generated_at or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    record = asdict(result)
+    # dataclasses.asdict() preserves tuple-typed fields as tuples. Persisting
+    # through JSON would silently turn them into lists on the next read, so
+    # normalize here too -- otherwise the in-memory path used directly by
+    # strategy_promotion_policy.main() (no JSON round-trip) sees a tuple
+    # where evaluate_strategy_promotion requires an exact list and fails
+    # closed on every real call, regardless of how clean the evidence is.
+    record["realized_trades"] = list(record["realized_trades"])
+    record["accounting_excluded_tickers"] = list(record["accounting_excluded_tickers"])
     return {
         "schema_version": REPORT_SCHEMA_VERSION,
-        **asdict(result),
+        **record,
         "source_sha": normalized_sha,
         "generated_at": generated.isoformat(timespec="seconds"),
         "strategy_intent_prefix": STRATEGY_INTENT_PREFIX,
