@@ -31,8 +31,10 @@ from pathlib import Path
 from typing import Callable, Iterable
 
 from ai_asset_platform.brokers.ibkr_commission_snapshot import (
+    DEFAULT_LEDGER_PATH as DEFAULT_COMMISSION_LEDGER_PATH,
     IbkrCommissionEvidence,
     IbkrPaperCommissionSnapshot,
+    persist_commission_ledger,
     preview_ibkr_paper_commission_snapshot,
 )
 from ai_asset_platform.brokers.ibkr_completed_order_evidence import (
@@ -673,6 +675,7 @@ def capture_broker_provenance_evidence_for_fill(
     max_attempts: int = DEFAULT_CAPTURE_MAX_ATTEMPTS,
     retry_interval_seconds: float = DEFAULT_CAPTURE_RETRY_INTERVAL_SECONDS,
     captured_evidence_path: Path = DEFAULT_CAPTURED_EVIDENCE_PATH,
+    commission_ledger_path: Path = DEFAULT_COMMISSION_LEDGER_PATH,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> BrokerProvenanceResult:
     """Durably capture broker-provenance evidence for ONE just-confirmed natural fill.
@@ -694,6 +697,32 @@ def capture_broker_provenance_evidence_for_fill(
     is ever fabricated: if a row never appears, the final verification
     below simply stays BLOCKED for this fill, exactly as it would without
     this function ever having run.
+
+    Once this call's retries settle, each exec_id's FINAL observed
+    commission row (not any earlier, possibly-preliminary value from an
+    earlier attempt) is merged into the local accounting commission ledger
+    (``persist_commission_ledger`` / ``commission_ledger_path``) -- the
+    ledger ``strategy_profitability_evidence`` reads for net-of-fee PnL --
+    so a future fee-aware close does not depend on someone remembering to
+    run the manual one-shot commission-snapshot tool before IBKR's own
+    commission report ages out, exactly as it did for the 2026-11-27 AAPL
+    fill. This merge is append-only, fails closed on a genuine conflicting
+    value for the same exec_id (never silently overwritten), and a failure
+    to merge is swallowed exactly like any other best-effort capture
+    failure here -- it never blocks order confirmation or discards the row
+    this function already persisted to ``captured_evidence_path``.
+
+    The final verification below never trusts the ``local_commission_report``
+    argument: it is always discarded and replaced with a fresh read of
+    ``commission_ledger_path`` taken after the merge above, whatever that
+    read produces -- the real content if it parses, or ``None`` if the
+    file does not exist yet or fails to parse. A caller-supplied value is
+    never substituted in any of those cases, so a stale pre-call snapshot
+    can never produce a false pass, and a save failure, a not-yet-created
+    ledger, and an unreadable ledger all collapse to the same outcome:
+    unconfirmed. The ``local_commission_report`` parameter is kept for
+    backward compatibility with existing callers and tests but has no
+    effect on this function's own return value.
 
     Read-only throughout; never creates, changes, cancels, retries, or
     transmits an order, and never contacts a Live endpoint. Never raises --
@@ -852,6 +881,64 @@ def capture_broker_provenance_evidence_for_fill(
         if all_complete or attempt == max_attempts:
             break
         sleep_fn(retry_interval_seconds)
+
+    # Sync commission into the accounting ledger exactly once, using each
+    # exec_id's FINAL observed value -- not per-attempt. IBKR's commission
+    # report can arrive as a preliminary value that a later attempt
+    # corrects (see test_capture_persists_a_changed_commission_value_not_
+    # just_its_presence); persisting per-attempt would write the
+    # preliminary value first and then have the ledger's own fail-closed
+    # conflict detection permanently reject the correction, leaving net
+    # PnL silently wrong instead of merely incomplete.
+    for exec_id in needed_exec_ids:
+        commission_row = collected[exec_id]["commission"]
+        if commission_row is None:
+            continue
+        try:
+            persist_commission_ledger(
+                IbkrPaperCommissionSnapshot(
+                    connected=True,
+                    endpoint_port=None,
+                    commissions=(commission_row,),
+                ),
+                ledger_path=commission_ledger_path,
+            )
+        except (ValueError, TimeoutError, OSError):
+            # Best-effort only -- a genuine conflicting ledger row, lock
+            # contention outlasting persist_commission_ledger's own bounded
+            # retry, or any other known merge failure must never discard
+            # the captured-evidence row already persisted above, and must
+            # never block order confirmation (this always runs after the
+            # fill is already recorded). Deliberately narrower than a bare
+            # `except Exception` so an unexpected bug in this new code path
+            # is not silently masked here too -- it still cannot reach
+            # order confirmation, because the caller of this whole function
+            # already wraps it in its own best-effort guard. A conflict
+            # here means the ledger disagrees with this exec_id's final
+            # commission and needs manual review -- exactly as fail-closed
+            # as persist_commission_ledger already is for the manual
+            # ibkr_commission_evidence_once.sh path.
+            pass
+
+    # Codex finding on PR #386 (round 2): local_commission_report, as
+    # passed in by the caller, is a snapshot taken BEFORE this call --
+    # from the exact same file this call may have just written to above.
+    # Re-reading commission_ledger_path fresh and ALWAYS using that result
+    # (never falling back to the caller's stale parameter, even when the
+    # fresh read comes back empty) is the only way to guarantee a pass
+    # can never be granted on old information: a successful write now
+    # verifies correctly against what was actually just written; a failed
+    # write, a ledger that does not exist yet, and a ledger that fails to
+    # parse all collapse to the SAME unconfirmed state (local_commission_report
+    # = None), because none of those three are "the ledger agrees with
+    # the broker" -- they are all simply "not yet confirmed," and must be
+    # indistinguishable from each other here. The caller-supplied
+    # parameter is deliberately never trusted for this decision once this
+    # function has had the chance to check the real, current file itself.
+    try:
+        local_commission_report = _load_json_object(commission_ledger_path)
+    except StrategyProfitabilityEvidenceError:
+        local_commission_report = None
 
     assert execution_snapshot is not None
     assert commission_snapshot is not None

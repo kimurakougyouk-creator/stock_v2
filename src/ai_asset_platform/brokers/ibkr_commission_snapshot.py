@@ -10,10 +10,17 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 import json
 import math
+import os
 from pathlib import Path
+import sys
 from threading import Event, Thread
 import time
 from typing import Iterable
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 from ibapi.client import EClient
 from ibapi.execution import ExecutionFilter
@@ -314,42 +321,140 @@ def _load_commission_ledger(path: Path) -> dict[str, IbkrCommissionEvidence]:
     return result
 
 
+def _commission_ledger_lock_path(ledger_path: Path) -> Path:
+    return ledger_path.parent / f"{ledger_path.name}.lock"
+
+
+def _lock_commission_ledger_nonblocking(descriptor: int) -> bool:
+    """True if the OS-level exclusive lock on ``descriptor`` was acquired,
+    False if another still-alive process already holds it.
+
+    Mirrors ``live_pilot_completion._lock_exclusive``'s cross-platform
+    approach (``fcntl.flock`` on POSIX, ``msvcrt.locking`` on Windows),
+    except non-blocking: the caller (``persist_commission_ledger``) owns
+    the bounded retry loop, rather than this blocking forever. Unlike a
+    sentinel file's mere existence, this is a real OS-held lock tied to
+    the holding process's open file descriptor -- while that process is
+    alive, acquisition genuinely fails every time regardless of how long
+    it has been held (no time-based override, so a live holder can never
+    be preempted); if that process crashes or is killed, the OS closes
+    its descriptor and releases the lock automatically, so the very next
+    attempt here succeeds with no staleness heuristic needed at all.
+    """
+    try:
+        if sys.platform == "win32":
+            if os.fstat(descriptor).st_size < 1:
+                os.write(descriptor, b"\0")
+                os.fsync(descriptor)
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock_commission_ledger(descriptor: int) -> None:
+    try:
+        if sys.platform == "win32":
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
 def persist_commission_ledger(
     snapshot: IbkrPaperCommissionSnapshot,
     *,
     ledger_path: Path = DEFAULT_LEDGER_PATH,
+    lock_retry_attempts: int = 20,
+    lock_retry_interval_seconds: float = 0.05,
+    sleep_fn=time.sleep,
 ) -> None:
+    """Merge ``snapshot`` into the durable commission ledger at ``ledger_path``.
+
+    Guarded end-to-end (read, merge, atomic write) by a real OS-level
+    exclusive lock (see ``_lock_commission_ledger_nonblocking``), so two
+    writers -- e.g. the manual ``ibkr_commission_evidence_once.sh``
+    one-shot and the automatic per-fill sync in
+    ``strategy_broker_provenance.capture_broker_provenance_evidence_for_fill``,
+    or two fills captured close together -- can never race a
+    read-merge-write cycle against each other and silently lose a row.
+    Contention is expected to be brief (file I/O, not a network round
+    trip), so a short bounded retry is given before giving up, rather than
+    refusing on the very first collision. If the lock still cannot be
+    acquired within that bounded retry, raises ``TimeoutError`` -- a
+    well-defined failure a caller can treat exactly like any other
+    persist failure (never partially written, never silently misread as
+    success).
+
+    This is a genuine OS-held lock, not a sentinel file's mere existence:
+    while another process is actually alive and holding it, acquisition
+    fails every single retry no matter how long it has been held, so a
+    live holder can never be wrongly preempted. If that other process
+    instead crashes or is killed mid-write, the OS releases its lock the
+    moment the process's file descriptor closes -- automatically, with no
+    time-based staleness heuristic needed, and no window where a second
+    writer could believe it holds exclusive access while the first one
+    still legitimately does.
+    """
     if not snapshot.ready:
         raise ValueError("refusing to persist an unready commission snapshot to ledger")
 
-    existing = _load_commission_ledger(ledger_path)
-    merged = dict(existing)
-    for row in snapshot.commissions:
-        previous = merged.get(row.exec_id)
-        if previous is not None and previous != row:
-            raise ValueError(
-                f"commission ledger conflict for exec_id={row.exec_id}"
-            )
-        merged[row.exec_id] = row
+    lock_path = _commission_ledger_lock_path(ledger_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(str(lock_path), os.O_RDWR | os.O_CREAT)
 
-    payload = {
-        "schema_version": LEDGER_SCHEMA_VERSION,
-        "paper_only": True,
-        "commission_count": len(merged),
-        "commissions": [
-            asdict(merged[exec_id]) for exec_id in sorted(merged)
-        ],
-        "order_sent": False,
-        "live_order_sent": False,
-        "live_trading": "PROHIBITED",
-    }
-    ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = ledger_path.with_suffix(ledger_path.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    temporary.replace(ledger_path)
+    acquired = False
+    try:
+        for attempt in range(lock_retry_attempts):
+            if _lock_commission_ledger_nonblocking(descriptor):
+                acquired = True
+                break
+            if attempt + 1 < lock_retry_attempts:
+                sleep_fn(lock_retry_interval_seconds)
+        if not acquired:
+            raise TimeoutError(
+                f"commission ledger is locked by another writer: {ledger_path}"
+            )
+
+        try:
+            existing = _load_commission_ledger(ledger_path)
+            merged = dict(existing)
+            for row in snapshot.commissions:
+                previous = merged.get(row.exec_id)
+                if previous is not None and previous != row:
+                    raise ValueError(
+                        f"commission ledger conflict for exec_id={row.exec_id}"
+                    )
+                merged[row.exec_id] = row
+
+            payload = {
+                "schema_version": LEDGER_SCHEMA_VERSION,
+                "paper_only": True,
+                "commission_count": len(merged),
+                "commissions": [
+                    asdict(merged[exec_id]) for exec_id in sorted(merged)
+                ],
+                "order_sent": False,
+                "live_order_sent": False,
+                "live_trading": "PROHIBITED",
+            }
+            ledger_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = ledger_path.with_suffix(ledger_path.suffix + ".tmp")
+            temporary.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            temporary.replace(ledger_path)
+        finally:
+            if acquired:
+                _unlock_commission_ledger(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def _load_prior_latest_snapshot_for_ledger(
