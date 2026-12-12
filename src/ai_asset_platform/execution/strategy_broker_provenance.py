@@ -712,6 +712,18 @@ def capture_broker_provenance_evidence_for_fill(
     failure here -- it never blocks order confirmation or discards the row
     this function already persisted to ``captured_evidence_path``.
 
+    The final verification below never trusts the ``local_commission_report``
+    argument: it is always discarded and replaced with a fresh read of
+    ``commission_ledger_path`` taken after the merge above, whatever that
+    read produces -- the real content if it parses, or ``None`` if the
+    file does not exist yet or fails to parse. A caller-supplied value is
+    never substituted in any of those cases, so a stale pre-call snapshot
+    can never produce a false pass, and a save failure, a not-yet-created
+    ledger, and an unreadable ledger all collapse to the same outcome:
+    unconfirmed. The ``local_commission_report`` parameter is kept for
+    backward compatibility with existing callers and tests but has no
+    effect on this function's own return value.
+
     Read-only throughout; never creates, changes, cancels, retries, or
     transmits an order, and never contacts a Live endpoint. Never raises --
     any exception is a best-effort capture failure, not a Paper order
@@ -908,24 +920,25 @@ def capture_broker_provenance_evidence_for_fill(
             # ibkr_commission_evidence_once.sh path.
             pass
 
-    # Codex finding on PR #386: local_commission_report, as passed in by
-    # the caller, is a snapshot taken BEFORE this call -- from the exact
-    # same file this call may have just written to above. Verifying
-    # against that stale copy means a successful write here would still
-    # show up as "no local commission ledger entry to cross-check" below,
-    # falsely reporting this fill as unverified even though the ledger now
-    # genuinely agrees with the broker. Re-reading the ledger fresh makes
-    # a successful sync verify correctly; if the sync instead failed (or
-    # this reload itself fails), the ledger still lacks this exec_id, so
-    # the existing missing-entry blocker below correctly reports this
-    # fill's accounting evidence as unconfirmed -- not silently papered
-    # over, and not fabricated either.
+    # Codex finding on PR #386 (round 2): local_commission_report, as
+    # passed in by the caller, is a snapshot taken BEFORE this call --
+    # from the exact same file this call may have just written to above.
+    # Re-reading commission_ledger_path fresh and ALWAYS using that result
+    # (never falling back to the caller's stale parameter, even when the
+    # fresh read comes back empty) is the only way to guarantee a pass
+    # can never be granted on old information: a successful write now
+    # verifies correctly against what was actually just written; a failed
+    # write, a ledger that does not exist yet, and a ledger that fails to
+    # parse all collapse to the SAME unconfirmed state (local_commission_report
+    # = None), because none of those three are "the ledger agrees with
+    # the broker" -- they are all simply "not yet confirmed," and must be
+    # indistinguishable from each other here. The caller-supplied
+    # parameter is deliberately never trusted for this decision once this
+    # function has had the chance to check the real, current file itself.
     try:
-        fresh_local_commission_report = _load_json_object(commission_ledger_path)
+        local_commission_report = _load_json_object(commission_ledger_path)
     except StrategyProfitabilityEvidenceError:
-        fresh_local_commission_report = None
-    if fresh_local_commission_report is not None:
-        local_commission_report = fresh_local_commission_report
+        local_commission_report = None
 
     assert execution_snapshot is not None
     assert commission_snapshot is not None

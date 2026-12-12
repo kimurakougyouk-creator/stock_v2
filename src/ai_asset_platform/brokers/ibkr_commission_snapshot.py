@@ -315,17 +315,52 @@ def _load_commission_ledger(path: Path) -> dict[str, IbkrCommissionEvidence]:
     return result
 
 
+# Automatic, unattended callers (this module's own per-fill sync) have no
+# human available to notice and clear a lock abandoned by a writer that
+# crashed mid-write -- unlike the manual ibkr_commission_evidence_once.sh
+# one-shot, where a stuck lock is at least visible to whoever ran it. A
+# lock genuinely held for this long would mean something is very wrong
+# elsewhere (a normal read-merge-write-replace is local file I/O, not a
+# network call), so treating it as abandoned and reclaiming it is safer
+# than leaving every future writer -- manual and automatic alike --
+# permanently blocked by a lock nobody is ever going to release.
+_COMMISSION_LEDGER_LOCK_STALE_AFTER_SECONDS = 300.0
+
+
 def _commission_ledger_lock_path(ledger_path: Path) -> Path:
     return ledger_path.parent / f"{ledger_path.name}.lock"
 
 
-def _try_acquire_commission_ledger_lock(ledger_path: Path) -> bool:
+def _try_acquire_commission_ledger_lock(
+    ledger_path: Path,
+    *,
+    stale_after_seconds: float = _COMMISSION_LEDGER_LOCK_STALE_AFTER_SECONDS,
+    now_fn=time.time,
+) -> bool:
     lock_path = _commission_ledger_lock_path(ledger_path)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     try:
         fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
     except FileExistsError:
-        return False
+        try:
+            age_seconds = now_fn() - lock_path.stat().st_mtime
+        except OSError:
+            # The lock vanished between the failed create above and this
+            # check (another writer just released it) -- treat exactly
+            # like "still held," the next retry attempt will see it gone.
+            return False
+        if age_seconds <= stale_after_seconds:
+            return False
+        try:
+            lock_path.unlink()
+        except OSError:
+            # Someone else is reclaiming it at the same moment -- let the
+            # normal bounded retry loop try again rather than racing here.
+            return False
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            return False
     os.close(fd)
     return True
 
@@ -343,7 +378,9 @@ def persist_commission_ledger(
     ledger_path: Path = DEFAULT_LEDGER_PATH,
     lock_retry_attempts: int = 20,
     lock_retry_interval_seconds: float = 0.05,
+    lock_stale_after_seconds: float = _COMMISSION_LEDGER_LOCK_STALE_AFTER_SECONDS,
     sleep_fn=time.sleep,
+    now_fn=time.time,
 ) -> None:
     """Merge ``snapshot`` into the durable commission ledger at ``ledger_path``.
 
@@ -359,13 +396,24 @@ def persist_commission_ledger(
     acquired, raises ``TimeoutError`` -- a well-defined failure a caller
     can treat exactly like any other persist failure (never partially
     written, never silently misread as success).
+
+    A lock file older than ``lock_stale_after_seconds`` (default 300s) is
+    treated as abandoned by a writer that crashed or was killed mid-write
+    and reclaimed automatically, rather than blocking every future writer
+    -- manual and automatic alike -- forever. This is a local file lock,
+    not a distributed one: the file's own mtime is the only signal
+    available, so this cannot distinguish "genuinely still writing, very
+    slowly" from "abandoned"; 300s is deliberately far longer than any
+    real read-merge-write-replace of this small JSON file should ever take.
     """
     if not snapshot.ready:
         raise ValueError("refusing to persist an unready commission snapshot to ledger")
 
     acquired = False
     for attempt in range(lock_retry_attempts):
-        if _try_acquire_commission_ledger_lock(ledger_path):
+        if _try_acquire_commission_ledger_lock(
+            ledger_path, stale_after_seconds=lock_stale_after_seconds, now_fn=now_fn
+        ):
             acquired = True
             break
         if attempt + 1 < lock_retry_attempts:

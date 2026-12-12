@@ -1314,7 +1314,16 @@ def test_capture_never_raises_when_the_ledger_lock_is_held_by_another_writer(
         sleep_fn=lambda _seconds: None,
     )
 
-    assert result.verified is True
+    # Codex finding on PR #386 (round 2): the ledger genuinely was NOT
+    # written (the lock was held the whole time), so this fill's
+    # accounting evidence must come back unconfirmed -- not verified=True
+    # from the caller's stale local_commission_report parameter, which is
+    # exactly the false-pass-on-old-information this fix exists to close.
+    assert result.verified is False
+    assert any(
+        "local commission ledger is unreadable" in blocker
+        for blocker in result.blockers
+    )
     # The lock was never ours to release, and the ledger was never written.
     assert lock_path.exists()
     assert not ledger_path.exists()
