@@ -64,6 +64,7 @@ from ai_asset_platform.reports.strategy_profitability_evidence import (
     _load_jsonl,
     _blocked_input_evidence,
     build_strategy_profitability_evidence,
+    exclude_tickers_with_unresolvable_accounting,
     select_and_dedupe_natural_strategy_fills,
 )
 
@@ -1012,6 +1013,25 @@ def audit_strategy_profitability_evidence_with_broker_provenance(
     except StrategyProfitabilityEvidenceError:
         provenance_fills = []
 
+    # The formal strategy-evaluation target and the broker-provenance
+    # verification target must match by construction, not by coincidence:
+    # exclude_tickers_with_unresolvable_accounting() is the single canonical
+    # answer to "which tickers' fills are actually evaluable right now?",
+    # computed exactly once here and handed to both the exact fills that get
+    # broker-verified below and to build_strategy_profitability_evidence
+    # (via precomputed_accounting_exclusion) so it never recomputes a
+    # possibly-divergent answer of its own. One ticker's unresolvable local
+    # accounting can therefore never force broker_provenance_verified=False
+    # for a different ticker's fully provable, independently reconciled
+    # fills. The excluded ticker is never silently dropped: its exclusion is
+    # still reported via evidence.accounting_excluded_tickers.
+    provenance_fills, accounting_excluded_tickers, accounting_exclusion_reasons = (
+        exclude_tickers_with_unresolvable_accounting(
+            provenance_fills,
+            account_currency=account,
+        )
+    )
+
     provenance = (
         collect_and_verify_broker_provenance(
             provenance_fills,
@@ -1027,6 +1047,10 @@ def audit_strategy_profitability_evidence_with_broker_provenance(
         account_currency=account,
         commission_report=commission_report,
         broker_provenance_verified=bool(provenance and provenance.verified),
+        precomputed_accounting_exclusion=(
+            accounting_excluded_tickers,
+            accounting_exclusion_reasons,
+        ),
     )
     return evidence, provenance
 

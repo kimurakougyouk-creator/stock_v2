@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 from dataclasses import asdict
 
@@ -17,10 +18,16 @@ from ai_asset_platform.brokers.ibkr_execution_snapshot import (
     IbkrPaperExecutionSnapshot,
 )
 from ai_asset_platform.execution.strategy_broker_provenance import (
+    audit_strategy_profitability_evidence_with_broker_provenance,
     capture_broker_provenance_evidence_for_fill,
     collect_and_verify_broker_provenance,
     verify_broker_provenance_for_strategy_fills,
 )
+from ai_asset_platform.reports.strategy_promotion_policy import (
+    StrategyPromotionPolicy,
+    evaluate_strategy_promotion,
+)
+from ai_asset_platform.reports.strategy_profitability_evidence import evidence_record
 
 
 DEFAULT_EXEC_TIME = "20261016 09:00:00 Asia/Tokyo"
@@ -1703,3 +1710,236 @@ def test_capture_merges_a_second_fills_commission_without_losing_the_first(
     assert ledger["commission_count"] == 2
     exec_ids = {row["exec_id"] for row in ledger["commissions"]}
     assert exec_ids == {"exec-1", "exec-2"}
+
+
+def test_real_verification_chain_matches_scope_but_exclusion_still_blocks_promotion(
+    tmp_path, monkeypatch
+):
+    """Full real chain, no shortcuts: writes real order-log/commission-ledger
+    files, monkeypatches only the broker network boundary (snapshot preview
+    functions + historical FX fetcher) so the ACTUAL
+    verify_broker_provenance_for_strategy_fills matching logic runs, then
+    calls the real audit_strategy_profitability_evidence_with_broker_provenance
+    (what strategy_promotion_policy.py main() uses) and the real
+    evaluate_strategy_promotion. broker_provenance_verified is never hardcoded
+    to True anywhere in this test.
+
+    AAPL's local fill is missing fx_to_account_rate, so it independently
+    fails BOTH the accounting layer (PR #387's first fix) AND the broker
+    provenance layer on its own (a foreign-currency fill must have its local
+    FX rate independently matched against broker evidence). Before the
+    scope-matching fix, verify_broker_provenance_for_strategy_fills's
+    blockers list was shared across all fills, so AAPL's one provenance
+    failure would have forced broker_provenance_verified=False for 9432.T's
+    fully verifiable trades too. audit_strategy_profitability_evidence_with_broker_provenance
+    now excludes the same ticker(s) build_strategy_profitability_evidence
+    itself excludes before requesting provenance, so the verification
+    target matches the evaluation target, and 9432.T's own evidence is
+    genuinely, correctly verified (provenance.verified is True, computed for
+    real, not hardcoded).
+
+    That correct, matching verification is NOT, by itself, enough to reach
+    PROMOTION_POLICY_PASS: evaluate_strategy_promotion separately refuses to
+    pass while accounting_excluded_fill_count is non-zero anywhere, because
+    excluding AAPL from the report is how the report stays honest about a
+    real unresolved problem -- it is not how that problem gets resolved.
+    """
+    strategy_source_sha = "b" * 40
+    strategy_parameters_sha = "2" * 64
+
+    aapl_fill = _fill(
+        ticker="AAPL",
+        side="BUY",
+        shares=1,
+        currency="USD",
+        reference_price=100.0,
+        created_at="2026-09-01T10:00:00+09:00",
+        order_intent_id="signal-runner:AAPL:BUY:1:2026-09-01T10:00:00+09:00",
+        broker_exec_fills=[{"exec_id": "aapl-buy-1", "shares": 1.0}],
+        mode="IBKR_PAPER",
+        status="FILLED",
+    )
+    aapl_fill["strategy_source_sha"] = strategy_source_sha
+    aapl_fill["strategy_parameters_sha"] = strategy_parameters_sha
+    # Deliberately no fx_to_account_rate: the real, currently-unresolved gap.
+
+    buy_fill = _fill(
+        order_intent_id="signal-runner:9432.T:BUY:100:2026-09-02T10:00:00+09:00",
+        created_at="2026-09-02T10:00:00+09:00",
+        broker_exec_fills=[{"exec_id": "ntt-buy-1", "shares": 100.0}],
+        broker_exec_ids=["ntt-buy-1"],
+        mode="IBKR_PAPER",
+        status="FILLED",
+    )
+    buy_fill["strategy_source_sha"] = strategy_source_sha
+    buy_fill["strategy_parameters_sha"] = strategy_parameters_sha
+    sell_fill = _fill(
+        side="SELL",
+        reference_price=180.0,
+        order_intent_id="signal-runner:9432.T:SELL:100:2026-09-03T10:00:00+09:00",
+        created_at="2026-09-03T10:00:00+09:00",
+        broker_exec_fills=[{"exec_id": "ntt-sell-1", "shares": 100.0}],
+        broker_exec_ids=["ntt-sell-1"],
+        mode="IBKR_PAPER",
+        status="FILLED",
+    )
+    sell_fill["strategy_source_sha"] = strategy_source_sha
+    sell_fill["strategy_parameters_sha"] = strategy_parameters_sha
+
+    order_log_path = tmp_path / "paper_orders.jsonl"
+    order_log_path.write_text(
+        "\n".join(
+            json.dumps(row) for row in (aapl_fill, buy_fill, sell_fill)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    local_commission_report = _local_commission_report(
+        _local_commission("aapl-buy-1", 5.0, "USD"),
+        _local_commission("ntt-buy-1", 5.0, "JPY"),
+        _local_commission("ntt-sell-1", 5.0, "JPY"),
+    )
+    commission_report_path = tmp_path / "commission_ledger.json"
+    commission_report_path.write_text(
+        json.dumps(local_commission_report), encoding="utf-8"
+    )
+
+    execution_snapshot = _execution_snapshot(
+        _execution(
+            exec_id="aapl-buy-1",
+            order_id=10,
+            perm_id=900,
+            symbol="AAPL",
+            currency="USD",
+            side="BUY",
+            quantity=1.0,
+            price=100.0,
+            time="20260901 10:00:00 Asia/Tokyo",
+        ),
+        _execution(
+            exec_id="ntt-buy-1",
+            order_id=11,
+            perm_id=901,
+            side="BUY",
+            quantity=100.0,
+            price=172.1,
+            time="20260902 10:00:00 Asia/Tokyo",
+        ),
+        _execution(
+            exec_id="ntt-sell-1",
+            order_id=12,
+            perm_id=902,
+            side="SELL",
+            quantity=100.0,
+            price=180.0,
+            time="20260903 10:00:00 Asia/Tokyo",
+        ),
+    )
+    commission_snapshot = _commission_snapshot(
+        _commission(exec_id="aapl-buy-1", commission=5.0, currency="USD"),
+        _commission(exec_id="ntt-buy-1", commission=5.0, currency="JPY"),
+        _commission(exec_id="ntt-sell-1", commission=5.0, currency="JPY"),
+    )
+    completed_order_snapshot = _completed_order_snapshot(
+        _completed_order(
+            order_id=10,
+            perm_id=900,
+            symbol="AAPL",
+            currency="USD",
+            action="BUY",
+            quantity=1.0,
+            limit_price=100.0,
+            completed_time="20260901 10:00:00 Asia/Tokyo",
+            order_ref="signal-runner:AAPL:BUY:1:2026-09-01T10:00:00+09:00",
+        ),
+        _completed_order(
+            order_id=11,
+            perm_id=901,
+            action="BUY",
+            quantity=100.0,
+            limit_price=172.1,
+            completed_time="20260902 10:00:00 Asia/Tokyo",
+            order_ref="signal-runner:9432.T:BUY:100:2026-09-02T10:00:00+09:00",
+        ),
+        _completed_order(
+            order_id=12,
+            perm_id=902,
+            action="SELL",
+            quantity=100.0,
+            limit_price=180.0,
+            completed_time="20260903 10:00:00 Asia/Tokyo",
+            order_ref="signal-runner:9432.T:SELL:100:2026-09-03T10:00:00+09:00",
+        ),
+    )
+
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_execution_snapshot",
+        lambda timeout: execution_snapshot,
+    )
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_commission_snapshot",
+        lambda timeout: commission_snapshot,
+    )
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_completed_orders",
+        lambda timeout: completed_order_snapshot,
+    )
+    monkeypatch.setattr(
+        provenance_module, "default_fx_rate_fetcher",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("AAPL must be excluded before any FX lookup is attempted")
+        ),
+    )
+
+    evidence, provenance = audit_strategy_profitability_evidence_with_broker_provenance(
+        order_log_path=order_log_path,
+        commission_report_path=commission_report_path,
+        account_currency="JPY",
+        timeout=5.0,
+    )
+
+    assert evidence.accounting_excluded_tickers == ("AAPL",)
+    assert evidence.closed_trade_count == 1
+    assert provenance is not None
+    assert provenance.verified is True, provenance.blockers
+    assert provenance.total_fill_count == 2
+    assert evidence.broker_provenance_verified is True
+
+    profitability = evidence_record(
+        evidence,
+        source_sha="a" * 40,
+        generated_at=datetime(2026, 9, 10, tzinfo=timezone.utc),
+        broker_connection_used=True,
+    )
+    policy = StrategyPromotionPolicy(
+        schema_version=1,
+        policy_version="integration-test-v1",
+        enabled=True,
+        strategy_source_sha=strategy_source_sha,
+        strategy_parameters_sha=strategy_parameters_sha,
+        minimum_closed_trades=1,
+        minimum_net_profit_account_currency=1.0,
+        maximum_drawdown_account_currency=1_000_000.0,
+        minimum_observation_span_seconds=1,
+        maximum_evidence_age_seconds=365 * 24 * 60 * 60,
+    )
+    decision = evaluate_strategy_promotion(
+        profitability,
+        policy,
+        source_sha="a" * 40,
+        now=datetime(2026, 9, 10, 1, 0, tzinfo=timezone.utc),
+    )
+
+    # The real verification chain above proves 9432.T's own broker evidence
+    # is genuinely verified and matches the evaluation target -- but AAPL's
+    # fill remains excluded for unresolvable accounting, and
+    # evaluate_strategy_promotion must still refuse PROMOTION_POLICY_PASS
+    # while that exclusion exists anywhere, regardless of how clean 9432.T
+    # is on its own.
+    assert decision.status == "PROMOTION_POLICY_BLOCKED", decision.blockers
+    assert decision.promotion_policy_passed is False
+    assert any(
+        "accounting_excluded_fill_count" in blocker for blocker in decision.blockers
+    )
+    assert decision.normal_live_strategy_deployment_allowed is False
