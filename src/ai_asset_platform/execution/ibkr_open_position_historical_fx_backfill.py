@@ -11,6 +11,28 @@ timestamp and queries IBKR's independent historical MIDPOINT market data,
 which stays queryable far longer than the live executions feed. No rate is
 ever guessed: a missing or stale historical bar fails closed with no ledger
 change. No broker order is created, changed, cancelled, or transmitted.
+
+Three additional safeguards, added after independent (Codex) review of the
+first version:
+
+1. ``created_at`` is cross-checked against any independent broker execution
+   time this repository can still find -- a live ``reqExecutions`` row, or a
+   durably captured broker-provenance row from ``strategy_broker_provenance``
+   -- using the same tolerance that module already established
+   (``MAX_LOCAL_VS_BROKER_TIMESTAMP_SKEW_SECONDS``). A disagreement beyond
+   that tolerance fails closed. When no independent evidence exists at all
+   (the expected case for a row old enough that ``ibkr_execution_reconcile``
+   itself could not recover it), that is recorded honestly on the written
+   row rather than silently treated as confirmed.
+2. The ledger file's exact bytes are snapshotted before the (network-bound)
+   historical FX lookup and re-checked immediately before writing; any
+   change in between aborts with no write, since the in-memory row index
+   this function computed could otherwise silently clobber a concurrent
+   change.
+3. The broker must currently report a non-zero quantity for the ticker
+   before this tool will touch it. A flat/closed position belongs to the
+   closed-position repair tool (``ibkr_closed_spy_fx_ledger_repair``-style),
+   not this one.
 """
 from __future__ import annotations
 
@@ -20,14 +42,33 @@ import json
 from pathlib import Path
 from typing import Callable
 
+from ai_asset_platform.brokers.ibkr_account_snapshot import (
+    IbkrPaperAccountSnapshot,
+    preview_ibkr_paper_account_snapshot,
+)
+from ai_asset_platform.brokers.ibkr_execution_snapshot import (
+    IbkrPaperExecutionSnapshot,
+    preview_ibkr_paper_execution_snapshot,
+)
 from ai_asset_platform.brokers.ibkr_fx_historical import (
     IbkrHistoricalFxResult,
     preview_ibkr_paper_historical_fx_rate,
 )
 from ai_asset_platform.core.account_clock import account_now, account_zone
 from ai_asset_platform.core.settings import PlatformSettings, SETTINGS
+from ai_asset_platform.execution.ibkr_execution_reconcile import (
+    _execution_reference_timestamp,
+)
+from ai_asset_platform.execution.strategy_broker_provenance import (
+    DEFAULT_CAPTURED_EVIDENCE_PATH,
+    MAX_LOCAL_VS_BROKER_TIMESTAMP_SKEW_SECONDS,
+    _load_captured_evidence_by_exec_id,
+    _symbol_for_ticker,
+)
 
 FxRateProvider = Callable[..., IbkrHistoricalFxResult]
+ExecutionSnapshotProvider = Callable[[], IbkrPaperExecutionSnapshot]
+AccountSnapshotProvider = Callable[[], IbkrPaperAccountSnapshot]
 
 
 @dataclass(frozen=True)
@@ -38,6 +79,7 @@ class HistoricalFxBackfillResult:
     fx_to_account_rate: float | None = None
     bar_timestamp: float | None = None
     backup_path: Path | None = None
+    timestamp_evidence: str | None = None
     order_sent: bool = False
 
 
@@ -45,18 +87,14 @@ class HistoricalFxBackfillError(ValueError):
     """Raised when a historical FX backfill cannot be proven safe."""
 
 
-def _load_jsonl(path: Path) -> list[dict]:
-    if not path.exists():
-        return []
+def _parse_jsonl(text: str) -> list[dict]:
     rows: list[dict] = []
-    for line_number, raw in enumerate(
-        path.read_text(encoding="utf-8", errors="strict").splitlines(), 1
-    ):
-        text = raw.strip()
-        if not text:
+    for line_number, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip()
+        if not line:
             continue
         try:
-            row = json.loads(text)
+            row = json.loads(line)
         except json.JSONDecodeError as exc:
             raise HistoricalFxBackfillError(
                 f"active ledger line {line_number} is invalid JSON"
@@ -88,6 +126,73 @@ def _is_match(record: dict, *, ticker: str, side: str, account_currency: str) ->
     return existing <= 0
 
 
+def _record_exec_ids(record: dict) -> list[str]:
+    ids: list[str] = []
+    for row in list(record.get("broker_exec_fills") or []):
+        if isinstance(row, dict):
+            value = str(row.get("exec_id", "")).strip()
+            if value and value not in ids:
+                ids.append(value)
+    for value in list(record.get("broker_exec_ids") or []):
+        value = str(value).strip()
+        if value and value not in ids:
+            ids.append(value)
+    return ids
+
+
+def _independent_broker_execution_epoch(
+    record: dict,
+    *,
+    execution_snapshot: IbkrPaperExecutionSnapshot | None,
+    captured_evidence_path: Path,
+) -> tuple[float | None, str]:
+    """Best-effort: find any independent broker-reported execution time.
+
+    Checked in order: a live ``reqExecutions`` snapshot, then the durable
+    broker-provenance capture file. Returns ``(None, reason)`` if neither
+    source has evidence for any of this record's exec_ids -- never a guess.
+    """
+    exec_ids = _record_exec_ids(record)
+    if not exec_ids:
+        return None, "target row has no exec_id to cross-check"
+
+    if execution_snapshot is not None and execution_snapshot.ready:
+        live_by_id = {
+            row.exec_id: row for row in execution_snapshot.executions if row.exec_id
+        }
+        for exec_id in exec_ids:
+            execution = live_by_id.get(exec_id)
+            if execution is not None:
+                epoch = _execution_reference_timestamp(execution.time)
+                if epoch is not None:
+                    return epoch, "live broker execution snapshot"
+
+    captured = _load_captured_evidence_by_exec_id(captured_evidence_path)
+    for exec_id in exec_ids:
+        row = captured.get(exec_id)
+        execution_row = row.get("execution") if row else None
+        if execution_row:
+            epoch = _execution_reference_timestamp(str(execution_row.get("time", "")))
+            if epoch is not None:
+                return epoch, "durably captured broker-provenance evidence"
+
+    return (
+        None,
+        "no independent broker execution-time evidence (live or captured) was found",
+    )
+
+
+def _broker_quantity(account: IbkrPaperAccountSnapshot, *, symbol: str) -> float:
+    matches = [
+        position
+        for position in account.positions
+        if position.symbol == symbol and position.sec_type in {"STK", "ETF"}
+    ]
+    if len(matches) != 1:
+        return 0.0
+    return float(matches[0].quantity)
+
+
 def backfill_open_position_historical_fx(
     *,
     ticker: str,
@@ -97,8 +202,12 @@ def backfill_open_position_historical_fx(
     settings: PlatformSettings = SETTINGS,
     max_age_seconds: float = 3600.0,
     fx_rate_provider: FxRateProvider = preview_ibkr_paper_historical_fx_rate,
+    execution_snapshot_provider: ExecutionSnapshotProvider = preview_ibkr_paper_execution_snapshot,
+    account_snapshot_provider: AccountSnapshotProvider = preview_ibkr_paper_account_snapshot,
+    captured_evidence_path: Path = DEFAULT_CAPTURED_EVIDENCE_PATH,
 ) -> HistoricalFxBackfillResult:
-    records = _load_jsonl(order_log_path)
+    original_text = order_log_path.read_text(encoding="utf-8") if order_log_path.exists() else ""
+    records = _parse_jsonl(original_text)
     if not records:
         return HistoricalFxBackfillResult(
             False, "active ledger is empty; nothing to backfill"
@@ -123,6 +232,23 @@ def backfill_open_position_historical_fx(
         )
 
     index, record = matches[0]
+
+    # Safeguard 3: refuse a flat/closed position. This tool is for an open
+    # position only; a closed one belongs to the closed-position repair tool.
+    account = account_snapshot_provider()
+    if not account.ready:
+        return HistoricalFxBackfillResult(
+            False, "broker Paper account snapshot is not ready"
+        )
+    symbol = _symbol_for_ticker(ticker)
+    broker_quantity = _broker_quantity(account, symbol=symbol)
+    if broker_quantity == 0.0:
+        return HistoricalFxBackfillResult(
+            False,
+            f"{ticker} is broker-flat (quantity 0); this tool only repairs an "
+            "open position -- use the closed-position repair tool instead",
+        )
+
     created_at_raw = record.get("created_at")
     if not created_at_raw:
         raise HistoricalFxBackfillError(
@@ -135,10 +261,35 @@ def backfill_open_position_historical_fx(
             "target row created_at is not a valid timestamp"
         ) from exc
 
+    # Safeguard 1: cross-check created_at against any independent broker
+    # execution-time evidence this repository can still find.
+    execution_snapshot = execution_snapshot_provider()
+    broker_epoch, evidence_source = _independent_broker_execution_epoch(
+        record,
+        execution_snapshot=execution_snapshot,
+        captured_evidence_path=captured_evidence_path,
+    )
+    local_epoch = created_at.timestamp()
+    if broker_epoch is not None:
+        skew = abs(local_epoch - broker_epoch)
+        if skew > MAX_LOCAL_VS_BROKER_TIMESTAMP_SKEW_SECONDS:
+            raise HistoricalFxBackfillError(
+                "target row created_at differs from independently verified broker "
+                f"execution time by {skew:.0f}s, exceeding the "
+                f"{MAX_LOCAL_VS_BROKER_TIMESTAMP_SKEW_SECONDS:.0f}s tolerance"
+            )
+        timestamp_evidence = (
+            f"created_at cross-checked against {evidence_source}; skew {skew:.1f}s"
+        )
+    else:
+        timestamp_evidence = (
+            f"created_at used as the fill-time anchor as-is; {evidence_source}"
+        )
+
     zone = account_zone(settings)
     local_created_at = created_at.astimezone(zone)
     currency = str(record.get("currency", "")).strip().upper()
-    reference_timestamp = created_at.timestamp()
+    reference_timestamp = local_epoch
     end_datetime = local_created_at.strftime("%Y%m%d %H:%M:%S") + f" {zone.key}"
 
     evidence = fx_rate_provider(
@@ -153,6 +304,21 @@ def backfill_open_position_historical_fx(
             False,
             "no usable historical FX evidence near the fill timestamp "
             f"(errors={list(evidence.errors)})",
+            timestamp_evidence=timestamp_evidence,
+        )
+
+    # Safeguard 2: the FX lookup above was network-bound; refuse to write if
+    # the ledger changed underneath us while that call was in flight, rather
+    # than blindly overwriting with our now-stale in-memory row index.
+    current_text = (
+        order_log_path.read_text(encoding="utf-8") if order_log_path.exists() else ""
+    )
+    if current_text != original_text:
+        return HistoricalFxBackfillResult(
+            False,
+            "active ledger changed while the historical FX rate was being "
+            "retrieved; refusing to overwrite",
+            timestamp_evidence=timestamp_evidence,
         )
 
     now = account_now(settings)
@@ -162,6 +328,7 @@ def backfill_open_position_historical_fx(
     repaired["fx_accounting_reference_timestamp"] = reference_timestamp
     repaired["fx_accounting_bar_timestamp"] = evidence.bar_timestamp
     repaired["fx_accounting_backfilled_at"] = now.isoformat(timespec="seconds")
+    repaired["fx_accounting_timestamp_evidence"] = timestamp_evidence
 
     stamp = now.strftime("%Y%m%dT%H%M%S%z")
     backup_dir.mkdir(parents=True, exist_ok=True)
@@ -172,7 +339,6 @@ def backfill_open_position_historical_fx(
         raise HistoricalFxBackfillError(
             "backup path already exists; refusing overwrite"
         )
-    original_text = order_log_path.read_text(encoding="utf-8")
     backup_path.write_text(original_text, encoding="utf-8")
 
     updated_records = list(records)
@@ -190,6 +356,7 @@ def backfill_open_position_historical_fx(
         float(evidence.rate),
         evidence.bar_timestamp,
         backup_path,
+        timestamp_evidence,
         order_sent=False,
     )
 
@@ -197,12 +364,13 @@ def backfill_open_position_historical_fx(
 def main() -> int:
     result = backfill_open_position_historical_fx(ticker="AAPL", side="BUY")
     print("===== IBKR OPEN-POSITION HISTORICAL FX BACKFILL =====")
-    print("CHANGED        :", result.changed)
-    print("REASON         :", result.reason)
-    print("FX RATE        :", result.fx_to_account_rate)
-    print("BAR TIMESTAMP  :", result.bar_timestamp)
-    print("BACKUP PATH    :", result.backup_path)
-    print("ORDER SENT     :", result.order_sent)
+    print("CHANGED             :", result.changed)
+    print("REASON              :", result.reason)
+    print("FX RATE             :", result.fx_to_account_rate)
+    print("BAR TIMESTAMP       :", result.bar_timestamp)
+    print("TIMESTAMP EVIDENCE  :", result.timestamp_evidence)
+    print("BACKUP PATH         :", result.backup_path)
+    print("ORDER SENT          :", result.order_sent)
     return 0 if result.changed or result.reason.startswith("no ") else 2
 
 
