@@ -1012,6 +1012,30 @@ def audit_strategy_profitability_evidence_with_broker_provenance(
     except StrategyProfitabilityEvidenceError:
         provenance_fills = []
 
+    # The formal strategy-evaluation target and the broker-provenance
+    # verification target must match. A preliminary (unverified) evidence
+    # pass tells us which ticker(s), if any, build_strategy_profitability_evidence
+    # excludes because their own accounting is unresolvable (see that
+    # function's per-ticker isolation). Those same tickers are excluded here
+    # before verification, so one ticker's unresolvable local evidence can
+    # never force broker_provenance_verified=False for a different ticker's
+    # fully provable, independently reconciled fills. The excluded ticker is
+    # never silently dropped: its exclusion is still reported via
+    # evidence.accounting_excluded_tickers.
+    preliminary_evidence = build_strategy_profitability_evidence(
+        records,
+        account_currency=account,
+        commission_report=commission_report,
+        broker_provenance_verified=False,
+    )
+    excluded_tickers = set(preliminary_evidence.accounting_excluded_tickers)
+    if excluded_tickers:
+        provenance_fills = [
+            fill
+            for fill in provenance_fills
+            if str(fill.get("ticker", "")).strip().upper() not in excluded_tickers
+        ]
+
     provenance = (
         collect_and_verify_broker_provenance(
             provenance_fills,
