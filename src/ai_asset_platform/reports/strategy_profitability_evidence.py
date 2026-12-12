@@ -685,12 +685,20 @@ def _blocked_input_evidence(*, reason: str, account_currency: str) -> StrategyPr
     )
 
 
-def _exclude_tickers_with_unresolvable_accounting(
+def exclude_tickers_with_unresolvable_accounting(
     strategy_fills: list[dict],
     *,
     account_currency: str,
 ) -> tuple[list[dict], tuple[str, ...], dict[str, str]]:
-    """Isolate each ticker's own accounting so one ticker's unresolved FX/cost
+    """Single canonical answer to "which tickers' fills are actually
+    evaluable right now?" Every layer that needs that answer -- this
+    module's own evidence builder, and strategy_broker_provenance.py's
+    audit orchestrator, which must verify broker evidence for exactly the
+    same fills this module will count -- calls this one function and uses
+    its result directly, instead of each independently re-deriving (or
+    silently diverging on) which tickers are excluded.
+
+    Isolate each ticker's own accounting so one ticker's unresolved FX/cost
     evidence can never block a different ticker's independently reconciled fills.
 
     calculate_realized_trade_history keeps all running state (quantities,
@@ -739,12 +747,19 @@ def build_strategy_profitability_evidence(
     account_currency: str = "JPY",
     commission_report: dict | None = None,
     broker_provenance_verified: bool = False,
+    precomputed_accounting_exclusion: tuple[tuple[str, ...], dict[str, str]] | None = None,
 ) -> StrategyProfitabilityEvidence:
     """Build strategy evidence while excluding every non-strategy fill.
 
     The existing account-currency trade-history engine is reused so FX is never
     guessed. Any missing/ambiguous cost basis or FX evidence blocks the report
     instead of manufacturing a result.
+
+    precomputed_accounting_exclusion lets a caller that already called
+    exclude_tickers_with_unresolvable_accounting() for its own purposes (see
+    strategy_broker_provenance.py's audit orchestrator) pass that exact
+    result back in, so the two layers are guaranteed to agree on exactly
+    which tickers are excluded without recomputing it a second time.
     """
     rows = [record for record in records if isinstance(record, dict)]
     raw_strategy_fills = select_natural_strategy_fills(rows)
@@ -775,12 +790,21 @@ def build_strategy_profitability_evidence(
         )
 
     deduped_fill_count = len(strategy_fills)
-    strategy_fills, accounting_excluded_tickers, accounting_exclusion_reasons = (
-        _exclude_tickers_with_unresolvable_accounting(
-            strategy_fills,
-            account_currency=account,
+    if precomputed_accounting_exclusion is not None:
+        accounting_excluded_tickers, accounting_exclusion_reasons = precomputed_accounting_exclusion
+        excluded_set = set(accounting_excluded_tickers)
+        strategy_fills = [
+            record
+            for record in strategy_fills
+            if str(record.get("ticker", "")).strip().upper() not in excluded_set
+        ]
+    else:
+        strategy_fills, accounting_excluded_tickers, accounting_exclusion_reasons = (
+            exclude_tickers_with_unresolvable_accounting(
+                strategy_fills,
+                account_currency=account,
+            )
         )
-    )
     accounting_excluded_fill_count = deduped_fill_count - len(strategy_fills)
 
     if deduped_fill_count == 0:
