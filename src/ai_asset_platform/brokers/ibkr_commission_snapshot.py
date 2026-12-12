@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 import json
 import math
+import os
 from pathlib import Path
 from threading import Event, Thread
 import time
@@ -314,42 +315,97 @@ def _load_commission_ledger(path: Path) -> dict[str, IbkrCommissionEvidence]:
     return result
 
 
+def _commission_ledger_lock_path(ledger_path: Path) -> Path:
+    return ledger_path.parent / f"{ledger_path.name}.lock"
+
+
+def _try_acquire_commission_ledger_lock(ledger_path: Path) -> bool:
+    lock_path = _commission_ledger_lock_path(ledger_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False
+    os.close(fd)
+    return True
+
+
+def _release_commission_ledger_lock(ledger_path: Path) -> None:
+    try:
+        _commission_ledger_lock_path(ledger_path).unlink()
+    except OSError:
+        pass
+
+
 def persist_commission_ledger(
     snapshot: IbkrPaperCommissionSnapshot,
     *,
     ledger_path: Path = DEFAULT_LEDGER_PATH,
+    lock_retry_attempts: int = 20,
+    lock_retry_interval_seconds: float = 0.05,
+    sleep_fn=time.sleep,
 ) -> None:
+    """Merge ``snapshot`` into the durable commission ledger at ``ledger_path``.
+
+    Guarded end-to-end (read, merge, atomic write) by an exclusive lock file
+    next to ``ledger_path``, so two writers -- e.g. the manual
+    ``ibkr_commission_evidence_once.sh`` one-shot and the automatic
+    per-fill sync in ``strategy_broker_provenance.capture_broker_provenance_evidence_for_fill``,
+    or two fills captured close together -- can never race a
+    read-merge-write cycle against each other and silently lose a row.
+    Contention is expected to be brief (file I/O, not a network round
+    trip), so a short bounded retry is given before giving up, rather than
+    refusing on the very first collision. If the lock still cannot be
+    acquired, raises ``TimeoutError`` -- a well-defined failure a caller
+    can treat exactly like any other persist failure (never partially
+    written, never silently misread as success).
+    """
     if not snapshot.ready:
         raise ValueError("refusing to persist an unready commission snapshot to ledger")
 
-    existing = _load_commission_ledger(ledger_path)
-    merged = dict(existing)
-    for row in snapshot.commissions:
-        previous = merged.get(row.exec_id)
-        if previous is not None and previous != row:
-            raise ValueError(
-                f"commission ledger conflict for exec_id={row.exec_id}"
-            )
-        merged[row.exec_id] = row
+    acquired = False
+    for attempt in range(lock_retry_attempts):
+        if _try_acquire_commission_ledger_lock(ledger_path):
+            acquired = True
+            break
+        if attempt + 1 < lock_retry_attempts:
+            sleep_fn(lock_retry_interval_seconds)
+    if not acquired:
+        raise TimeoutError(
+            f"commission ledger is locked by another writer: {ledger_path}"
+        )
 
-    payload = {
-        "schema_version": LEDGER_SCHEMA_VERSION,
-        "paper_only": True,
-        "commission_count": len(merged),
-        "commissions": [
-            asdict(merged[exec_id]) for exec_id in sorted(merged)
-        ],
-        "order_sent": False,
-        "live_order_sent": False,
-        "live_trading": "PROHIBITED",
-    }
-    ledger_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = ledger_path.with_suffix(ledger_path.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    temporary.replace(ledger_path)
+    try:
+        existing = _load_commission_ledger(ledger_path)
+        merged = dict(existing)
+        for row in snapshot.commissions:
+            previous = merged.get(row.exec_id)
+            if previous is not None and previous != row:
+                raise ValueError(
+                    f"commission ledger conflict for exec_id={row.exec_id}"
+                )
+            merged[row.exec_id] = row
+
+        payload = {
+            "schema_version": LEDGER_SCHEMA_VERSION,
+            "paper_only": True,
+            "commission_count": len(merged),
+            "commissions": [
+                asdict(merged[exec_id]) for exec_id in sorted(merged)
+            ],
+            "order_sent": False,
+            "live_order_sent": False,
+            "live_trading": "PROHIBITED",
+        }
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = ledger_path.with_suffix(ledger_path.suffix + ".tmp")
+        temporary.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        temporary.replace(ledger_path)
+    finally:
+        _release_commission_ledger_lock(ledger_path)
 
 
 def _load_prior_latest_snapshot_for_ledger(

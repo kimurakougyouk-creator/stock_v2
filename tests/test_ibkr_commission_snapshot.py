@@ -186,6 +186,126 @@ def test_commission_ledger_conflicting_exec_id_fails_closed(tmp_path):
     assert payload["commissions"][0]["commission"] == 1.25
 
 
+# --- Concurrent-write protection (fix: commission-ledger-auto-sync) --------
+#
+# persist_commission_ledger is now called both by the manual
+# ibkr_commission_evidence_once.sh one-shot AND automatically after every
+# natural Paper fill (strategy_broker_provenance.capture_broker_provenance_
+# evidence_for_fill). Without a lock around its own read-merge-write, two
+# overlapping callers could race and silently lose one caller's row. These
+# tests cover the lock added to close that gap.
+
+
+def test_persist_commission_ledger_retries_through_brief_lock_contention(tmp_path):
+    ledger = tmp_path / "commission_ledger.json"
+    lock_path = module._commission_ledger_lock_path(ledger)
+    # Simulate another writer already holding the lock when this call starts.
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    import os
+    os.close(os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+
+    sleeps: list[float] = []
+
+    def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        if len(sleeps) == 2:
+            # The other writer releases the lock partway through our retry
+            # budget, exactly as a brief, real overlap would resolve.
+            module._release_commission_ledger_lock(ledger)
+
+    snapshot = module.IbkrPaperCommissionSnapshot(
+        connected=True,
+        endpoint_port=4002,
+        commissions=(_row("exec-1", commission=1.25),),
+        order_sent=False,
+    )
+
+    module.persist_commission_ledger(
+        snapshot,
+        ledger_path=ledger,
+        lock_retry_attempts=10,
+        lock_retry_interval_seconds=0.0,
+        sleep_fn=fake_sleep,
+    )
+
+    payload = __import__("json").loads(ledger.read_text(encoding="utf-8"))
+    assert payload["commission_count"] == 1
+    assert len(sleeps) == 2
+    # The lock must be released again after a successful write, not left
+    # behind to block every future writer.
+    assert not lock_path.exists()
+
+
+def test_persist_commission_ledger_raises_timeout_when_lock_never_clears(tmp_path):
+    import os
+    import pytest
+
+    ledger = tmp_path / "commission_ledger.json"
+    lock_path = module._commission_ledger_lock_path(ledger)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    os.close(os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+
+    snapshot = module.IbkrPaperCommissionSnapshot(
+        connected=True,
+        endpoint_port=4002,
+        commissions=(_row("exec-1", commission=1.25),),
+        order_sent=False,
+    )
+
+    with pytest.raises(TimeoutError, match="locked"):
+        module.persist_commission_ledger(
+            snapshot,
+            ledger_path=ledger,
+            lock_retry_attempts=3,
+            lock_retry_interval_seconds=0.0,
+            sleep_fn=lambda _seconds: None,
+        )
+
+    # Never written to, and the pre-existing (other writer's) lock file is
+    # left exactly as it was -- this caller must not release a lock it
+    # never actually acquired.
+    assert not ledger.exists()
+    assert lock_path.exists()
+
+
+def test_persist_commission_ledger_releases_lock_after_a_conflict(tmp_path):
+    import pytest
+
+    ledger = tmp_path / "commission_ledger.json"
+    lock_path = module._commission_ledger_lock_path(ledger)
+    first = module.IbkrPaperCommissionSnapshot(
+        connected=True,
+        endpoint_port=4002,
+        commissions=(_row("exec-1", commission=1.25),),
+        order_sent=False,
+    )
+    conflicting = module.IbkrPaperCommissionSnapshot(
+        connected=True,
+        endpoint_port=4002,
+        commissions=(_row("exec-1", commission=9.99),),
+        order_sent=False,
+    )
+
+    module.persist_commission_ledger(first, ledger_path=ledger)
+    with pytest.raises(ValueError, match="conflict"):
+        module.persist_commission_ledger(conflicting, ledger_path=ledger)
+
+    # A failed (conflicting) write must still release the lock -- otherwise
+    # one conflict would permanently jam every future writer, including the
+    # manual ibkr_commission_evidence_once.sh path.
+    assert not lock_path.exists()
+    # And a third, non-conflicting write must still be able to proceed.
+    third = module.IbkrPaperCommissionSnapshot(
+        connected=True,
+        endpoint_port=4002,
+        commissions=(_row("exec-2", commission=2.5),),
+        order_sent=False,
+    )
+    module.persist_commission_ledger(third, ledger_path=ledger)
+    payload = __import__("json").loads(ledger.read_text(encoding="utf-8"))
+    assert payload["commission_count"] == 2
+
+
 def test_persist_snapshot_updates_latest_and_durable_ledger(tmp_path):
     latest = tmp_path / "latest.json"
     ledger = tmp_path / "ledger.json"

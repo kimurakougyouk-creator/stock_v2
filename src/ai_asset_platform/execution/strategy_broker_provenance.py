@@ -891,15 +891,21 @@ def capture_broker_provenance_evidence_for_fill(
                 ),
                 ledger_path=commission_ledger_path,
             )
-        except Exception:
-            # Best-effort only -- a genuine conflicting ledger row, or any
-            # other merge failure, must never discard the captured-evidence
-            # row already persisted above, and must never block order
-            # confirmation (this always runs after the fill is already
-            # recorded). A conflict here means the ledger disagrees with
-            # this exec_id's final commission and needs manual review --
-            # exactly as fail-closed as persist_commission_ledger already
-            # is for the manual ibkr_commission_evidence_once.sh path.
+        except (ValueError, TimeoutError, OSError):
+            # Best-effort only -- a genuine conflicting ledger row, lock
+            # contention outlasting persist_commission_ledger's own bounded
+            # retry, or any other known merge failure must never discard
+            # the captured-evidence row already persisted above, and must
+            # never block order confirmation (this always runs after the
+            # fill is already recorded). Deliberately narrower than a bare
+            # `except Exception` so an unexpected bug in this new code path
+            # is not silently masked here too -- it still cannot reach
+            # order confirmation, because the caller of this whole function
+            # already wraps it in its own best-effort guard. A conflict
+            # here means the ledger disagrees with this exec_id's final
+            # commission and needs manual review -- exactly as fail-closed
+            # as persist_commission_ledger already is for the manual
+            # ibkr_commission_evidence_once.sh path.
             pass
 
     assert execution_snapshot is not None

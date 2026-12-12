@@ -1270,6 +1270,61 @@ def test_capture_syncs_the_final_corrected_commission_value_to_the_ledger_not_th
     assert ledger["commissions"][0]["commission"] == 81.0
 
 
+def test_capture_never_raises_when_the_ledger_lock_is_held_by_another_writer(
+    tmp_path, monkeypatch
+):
+    # The ledger lock (added to prevent the manual
+    # ibkr_commission_evidence_once.sh path and this automatic path from
+    # racing each other) can time out under sustained contention. That
+    # TimeoutError must be absorbed here exactly like a genuine ledger
+    # conflict -- never propagated, never discarded the already-persisted
+    # captured-evidence row, never blocking order confirmation.
+    captured_path = tmp_path / "captured.jsonl"
+    ledger_path = tmp_path / "commission_ledger.json"
+    lock_path = ledger_path.parent / f"{ledger_path.name}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    import os
+
+    os.close(os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+
+    execution_row = _execution()
+    commission_row = _commission()
+
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_execution_snapshot",
+        lambda timeout: _execution_snapshot(execution_row),
+    )
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_commission_snapshot",
+        lambda timeout: _commission_snapshot(commission_row),
+    )
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_completed_orders",
+        lambda timeout: _completed_order_snapshot(_completed_order()),
+    )
+
+    result = capture_broker_provenance_evidence_for_fill(
+        _fill(),
+        local_commission_report=_local_commission_report(_local_commission()),
+        account_currency="JPY",
+        max_attempts=1,
+        retry_interval_seconds=0.0,
+        captured_evidence_path=captured_path,
+        commission_ledger_path=ledger_path,
+        sleep_fn=lambda _seconds: None,
+    )
+
+    assert result.verified is True
+    # The lock was never ours to release, and the ledger was never written.
+    assert lock_path.exists()
+    assert not ledger_path.exists()
+    saved = [
+        json.loads(line)
+        for line in captured_path.read_text(encoding="utf-8").strip().splitlines()
+    ]
+    assert saved[-1]["commission"] is not None
+
+
 def test_capture_persists_execution_row_even_if_a_later_attempt_raises(tmp_path, monkeypatch):
     # Codex P2 finding on PR #381: evidence already observed must be durable
     # before the next, potentially-failing collector call -- not held only in
