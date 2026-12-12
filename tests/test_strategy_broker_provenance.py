@@ -817,6 +817,7 @@ def test_capture_persists_rows_as_they_arrive_across_retries(tmp_path, monkeypat
         max_attempts=5,
         retry_interval_seconds=0.0,
         captured_evidence_path=captured_path,
+        commission_ledger_path=tmp_path / "commission_ledger.json",
         sleep_fn=sleeps.append,
     )
 
@@ -862,6 +863,7 @@ def test_capture_persists_partial_evidence_without_fabricating_when_commission_n
         max_attempts=3,
         retry_interval_seconds=0.0,
         captured_evidence_path=captured_path,
+        commission_ledger_path=tmp_path / "commission_ledger.json",
         sleep_fn=lambda _seconds: None,
     )
 
@@ -897,6 +899,7 @@ def test_capture_returns_blocked_without_persisting_when_execution_never_arrives
         max_attempts=2,
         retry_interval_seconds=0.0,
         captured_evidence_path=captured_path,
+        commission_ledger_path=tmp_path / "commission_ledger.json",
         sleep_fn=lambda _seconds: None,
     )
 
@@ -937,6 +940,7 @@ def test_capture_treats_fully_captured_exec_id_as_complete_without_duplicating(t
         max_attempts=4,
         retry_interval_seconds=0.0,
         captured_evidence_path=captured_path,
+        commission_ledger_path=tmp_path / "commission_ledger.json",
         sleep_fn=lambda _seconds: None,
     )
 
@@ -1046,6 +1050,7 @@ def test_capture_rejects_conflicted_commission_and_stays_blocked(tmp_path, monke
         max_attempts=2,
         retry_interval_seconds=0.0,
         captured_evidence_path=captured_path,
+        commission_ledger_path=tmp_path / "commission_ledger.json",
         sleep_fn=lambda _seconds: None,
     )
 
@@ -1104,6 +1109,7 @@ def test_capture_retroactively_clears_commission_accepted_before_conflict_detect
         max_attempts=2,
         retry_interval_seconds=0.0,
         captured_evidence_path=captured_path,
+        commission_ledger_path=tmp_path / "commission_ledger.json",
         sleep_fn=lambda _seconds: None,
     )
 
@@ -1151,6 +1157,7 @@ def test_capture_rejects_conflicting_completed_order_rows_for_the_same_perm_id(
         max_attempts=2,
         retry_interval_seconds=0.0,
         captured_evidence_path=captured_path,
+        commission_ledger_path=tmp_path / "commission_ledger.json",
         sleep_fn=lambda _seconds: None,
     )
 
@@ -1200,6 +1207,7 @@ def test_capture_persists_a_changed_commission_value_not_just_its_presence(
         max_attempts=2,
         retry_interval_seconds=0.0,
         captured_evidence_path=captured_path,
+        commission_ledger_path=tmp_path / "commission_ledger.json",
         sleep_fn=lambda _seconds: None,
     )
 
@@ -1210,6 +1218,133 @@ def test_capture_persists_a_changed_commission_value_not_just_its_presence(
     assert len(saved_rows) == 2
     assert saved_rows[0]["commission"]["commission"] == 80.0
     assert saved_rows[1]["commission"]["commission"] == 81.0
+
+
+def test_capture_syncs_the_final_corrected_commission_value_to_the_ledger_not_the_preliminary_one(
+    tmp_path, monkeypatch
+):
+    # Self-review finding before requesting Codex review on PR #386: if the
+    # ledger sync ran per-attempt (like the captured_evidence_path append
+    # above), the preliminary 80.0 would be written to the ledger first,
+    # then the corrected 81.0 would collide with it under
+    # persist_commission_ledger's own fail-closed same-exec_id conflict
+    # check -- permanently discarding the correction and leaving net PnL
+    # silently wrong, not merely incomplete. The ledger sync must use only
+    # the FINAL value observed once this call's retries are done.
+    captured_path = tmp_path / "captured.jsonl"
+    ledger_path = tmp_path / "commission_ledger.json"
+    execution_row = _execution()
+    attempts = {"count": 0}
+
+    def fake_commission(timeout):
+        attempts["count"] += 1
+        if attempts["count"] == 1:
+            return _commission_snapshot(_commission(commission=80.0))
+        return _commission_snapshot(_commission(commission=81.0))
+
+    monkeypatch.setattr(
+        provenance_module,
+        "preview_ibkr_paper_execution_snapshot",
+        lambda timeout: _execution_snapshot(execution_row),
+    )
+    monkeypatch.setattr(provenance_module, "preview_ibkr_paper_commission_snapshot", fake_commission)
+    monkeypatch.setattr(
+        provenance_module,
+        "preview_ibkr_paper_completed_orders",
+        lambda timeout: _completed_order_snapshot(),
+    )
+
+    capture_broker_provenance_evidence_for_fill(
+        _fill(),
+        local_commission_report=_local_commission_report(_local_commission()),
+        account_currency="JPY",
+        max_attempts=2,
+        retry_interval_seconds=0.0,
+        captured_evidence_path=captured_path,
+        commission_ledger_path=ledger_path,
+        sleep_fn=lambda _seconds: None,
+    )
+
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert ledger["commission_count"] == 1
+    assert ledger["commissions"][0]["commission"] == 81.0
+
+
+def test_capture_never_raises_when_the_ledger_lock_is_held_by_another_writer(
+    tmp_path, monkeypatch
+):
+    # The ledger lock (added to prevent the manual
+    # ibkr_commission_evidence_once.sh path and this automatic path from
+    # racing each other) can time out under sustained contention. That
+    # TimeoutError must be absorbed here exactly like a genuine ledger
+    # conflict -- never propagated, never discarded the already-persisted
+    # captured-evidence row, never blocking order confirmation.
+    captured_path = tmp_path / "captured.jsonl"
+    ledger_path = tmp_path / "commission_ledger.json"
+    lock_path = ledger_path.parent / f"{ledger_path.name}.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    import os
+
+    import ai_asset_platform.brokers.ibkr_commission_snapshot as commission_snapshot_module
+
+    # A genuinely separate file descriptor, OS-locked, simulating another
+    # live writer -- not merely a sentinel file's existence, which the
+    # real persist_commission_ledger no longer checks (Codex finding on
+    # PR #386 round 3: a time-based staleness override on a sentinel file
+    # let a second writer preempt a still-alive holder).
+    other_descriptor = os.open(str(lock_path), os.O_RDWR | os.O_CREAT)
+    assert commission_snapshot_module._lock_commission_ledger_nonblocking(
+        other_descriptor
+    )
+
+    execution_row = _execution()
+    commission_row = _commission()
+
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_execution_snapshot",
+        lambda timeout: _execution_snapshot(execution_row),
+    )
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_commission_snapshot",
+        lambda timeout: _commission_snapshot(commission_row),
+    )
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_completed_orders",
+        lambda timeout: _completed_order_snapshot(_completed_order()),
+    )
+
+    result = capture_broker_provenance_evidence_for_fill(
+        _fill(),
+        local_commission_report=_local_commission_report(_local_commission()),
+        account_currency="JPY",
+        max_attempts=1,
+        retry_interval_seconds=0.0,
+        captured_evidence_path=captured_path,
+        commission_ledger_path=ledger_path,
+        sleep_fn=lambda _seconds: None,
+    )
+
+    # Codex finding on PR #386 (round 2): the ledger genuinely was NOT
+    # written (the lock was held the whole time), so this fill's
+    # accounting evidence must come back unconfirmed -- not verified=True
+    # from the caller's stale local_commission_report parameter, which is
+    # exactly the false-pass-on-old-information this fix exists to close.
+    assert result.verified is False
+    assert any(
+        "local commission ledger is unreadable" in blocker
+        for blocker in result.blockers
+    )
+    # The lock was never ours to release, and the ledger was never written.
+    assert lock_path.exists()
+    assert not ledger_path.exists()
+    saved = [
+        json.loads(line)
+        for line in captured_path.read_text(encoding="utf-8").strip().splitlines()
+    ]
+    assert saved[-1]["commission"] is not None
+
+    commission_snapshot_module._unlock_commission_ledger(other_descriptor)
+    os.close(other_descriptor)
 
 
 def test_capture_persists_execution_row_even_if_a_later_attempt_raises(tmp_path, monkeypatch):
@@ -1245,6 +1380,7 @@ def test_capture_persists_execution_row_even_if_a_later_attempt_raises(tmp_path,
             max_attempts=3,
             retry_interval_seconds=0.0,
             captured_evidence_path=captured_path,
+            commission_ledger_path=tmp_path / "commission_ledger.json",
             sleep_fn=lambda _seconds: None,
         )
         raise AssertionError("expected the simulated crash to propagate")
@@ -1300,6 +1436,7 @@ def test_capture_completes_a_previously_partial_capture_when_commission_arrives_
         max_attempts=2,
         retry_interval_seconds=0.0,
         captured_evidence_path=captured_path,
+        commission_ledger_path=tmp_path / "commission_ledger.json",
         sleep_fn=lambda _seconds: None,
     )
 
@@ -1343,3 +1480,226 @@ def test_augment_snapshot_restores_missing_completed_order_when_execution_and_co
     assert merged_execution.executions == (execution_row,)
     assert merged_commission.commissions == (commission_row,)
     assert merged_completed.orders == (completed_row,)
+
+
+# --- Commission ledger auto-sync (fix: commission-ledger-auto-sync) --------
+#
+# Before this fix, a newly captured commission row only landed in
+# captured_evidence_path (used by provenance verification); the separate
+# accounting ledger that strategy_profitability_evidence reads for
+# net-of-fee PnL stayed empty unless someone manually ran the one-shot
+# ibkr_commission_snapshot CLI before IBKR's own commission report aged
+# out -- exactly the same failure mode as the 2026-11-27 AAPL FX gap, for
+# a different field. These tests cover the fix.
+
+
+def test_capture_persists_a_new_commission_row_into_the_accounting_ledger(
+    tmp_path, monkeypatch
+):
+    captured_path = tmp_path / "captured.jsonl"
+    ledger_path = tmp_path / "commission_ledger.json"
+    execution_row = _execution()
+    commission_row = _commission()
+
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_execution_snapshot",
+        lambda timeout: _execution_snapshot(execution_row),
+    )
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_commission_snapshot",
+        lambda timeout: _commission_snapshot(commission_row),
+    )
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_completed_orders",
+        lambda timeout: _completed_order_snapshot(_completed_order()),
+    )
+
+    result = capture_broker_provenance_evidence_for_fill(
+        _fill(),
+        local_commission_report=_local_commission_report(_local_commission()),
+        account_currency="JPY",
+        max_attempts=1,
+        retry_interval_seconds=0.0,
+        captured_evidence_path=captured_path,
+        commission_ledger_path=ledger_path,
+        sleep_fn=lambda _seconds: None,
+    )
+
+    assert result.verified is True
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert ledger["commission_count"] == 1
+    assert ledger["commissions"][0]["exec_id"] == commission_row.exec_id
+    assert ledger["commissions"][0]["commission"] == commission_row.commission
+    assert ledger["order_sent"] is False
+    assert ledger["live_order_sent"] is False
+
+
+def test_capture_verifies_against_the_freshly_written_ledger_not_a_stale_local_report(
+    tmp_path, monkeypatch
+):
+    # Codex finding on PR #386: local_commission_report, as the real
+    # caller (ibkr_signal_runtime._best_effort_capture_broker_provenance_evidence)
+    # supplies it, is loaded from commission_ledger_path BEFORE this call
+    # even starts -- i.e. before this call's own ledger write below has
+    # happened. Verifying against that stale copy would make even a
+    # perfectly successful ledger sync look unverified, because the
+    # pre-write snapshot still has no entry for this exec_id at all. This
+    # reproduces exactly that: the caller passes an empty local
+    # commission report (as if it had been loaded moments before this
+    # exec_id's row existed anywhere), and the fill must still verify as
+    # True because the ledger is re-read fresh after a successful write.
+    captured_path = tmp_path / "captured.jsonl"
+    ledger_path = tmp_path / "commission_ledger.json"
+    execution_row = _execution()
+    commission_row = _commission()
+
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_execution_snapshot",
+        lambda timeout: _execution_snapshot(execution_row),
+    )
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_commission_snapshot",
+        lambda timeout: _commission_snapshot(commission_row),
+    )
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_completed_orders",
+        lambda timeout: _completed_order_snapshot(_completed_order()),
+    )
+
+    result = capture_broker_provenance_evidence_for_fill(
+        _fill(),
+        local_commission_report=_local_commission_report(),  # empty: no rows yet
+        account_currency="JPY",
+        max_attempts=1,
+        retry_interval_seconds=0.0,
+        captured_evidence_path=captured_path,
+        commission_ledger_path=ledger_path,
+        sleep_fn=lambda _seconds: None,
+    )
+
+    assert result.verified is True, result.blockers
+
+
+def test_capture_never_raises_when_ledger_already_has_a_conflicting_row(
+    tmp_path, monkeypatch
+):
+    captured_path = tmp_path / "captured.jsonl"
+    ledger_path = tmp_path / "commission_ledger.json"
+    ledger_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "paper_only": True,
+                "commission_count": 1,
+                "commissions": [
+                    {
+                        "exec_id": "exec-1",
+                        "commission": 999.0,
+                        "currency": "JPY",
+                        "realized_pnl": None,
+                        "yield_value": None,
+                        "yield_redemption_date": None,
+                    }
+                ],
+                "order_sent": False,
+                "live_order_sent": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    before = ledger_path.read_text(encoding="utf-8")
+
+    execution_row = _execution()
+    commission_row = _commission()  # exec_id="exec-1", a different commission value
+
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_execution_snapshot",
+        lambda timeout: _execution_snapshot(execution_row),
+    )
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_commission_snapshot",
+        lambda timeout: _commission_snapshot(commission_row),
+    )
+    monkeypatch.setattr(
+        provenance_module, "preview_ibkr_paper_completed_orders",
+        lambda timeout: _completed_order_snapshot(_completed_order()),
+    )
+
+    # Must never raise -- a conflicting ledger value is a best-effort
+    # ledger-merge failure, not a capture failure, and must not propagate.
+    result = capture_broker_provenance_evidence_for_fill(
+        _fill(),
+        local_commission_report=_local_commission_report(_local_commission()),
+        account_currency="JPY",
+        max_attempts=1,
+        retry_interval_seconds=0.0,
+        captured_evidence_path=captured_path,
+        commission_ledger_path=ledger_path,
+        sleep_fn=lambda _seconds: None,
+    )
+
+    # Codex finding on PR #386: this fill's accounting evidence must come
+    # back as genuinely UNCONFIRMED, not falsely "verified" -- the ledger
+    # really does still disagree with the broker (999.0 vs the broker's
+    # 80.0) after the merge correctly refused to overwrite it, and
+    # verification now re-reads that real, current ledger state instead
+    # of trusting a stale local_commission_report passed in before this
+    # call started.
+    assert result.verified is False
+    assert any(
+        "broker commission amount does not match the local commission ledger" in blocker
+        for blocker in result.blockers
+    )
+    # The conflicting ledger row must survive untouched, not be clobbered.
+    assert ledger_path.read_text(encoding="utf-8") == before
+    # The captured-evidence row (a separate, independent store) must still
+    # have been persisted even though the ledger merge failed.
+    saved = [
+        json.loads(line)
+        for line in captured_path.read_text(encoding="utf-8").strip().splitlines()
+    ]
+    assert saved[-1]["commission"] is not None
+
+
+def test_capture_merges_a_second_fills_commission_without_losing_the_first(
+    tmp_path, monkeypatch
+):
+    captured_path = tmp_path / "captured.jsonl"
+    ledger_path = tmp_path / "commission_ledger.json"
+
+    def _run(fill, execution_row, commission_row):
+        monkeypatch.setattr(
+            provenance_module, "preview_ibkr_paper_execution_snapshot",
+            lambda timeout: _execution_snapshot(execution_row),
+        )
+        monkeypatch.setattr(
+            provenance_module, "preview_ibkr_paper_commission_snapshot",
+            lambda timeout: _commission_snapshot(commission_row),
+        )
+        monkeypatch.setattr(
+            provenance_module, "preview_ibkr_paper_completed_orders",
+            lambda timeout: _completed_order_snapshot(_completed_order()),
+        )
+        return capture_broker_provenance_evidence_for_fill(
+            fill,
+            local_commission_report=_local_commission_report(_local_commission()),
+            account_currency="JPY",
+            max_attempts=1,
+            retry_interval_seconds=0.0,
+            captured_evidence_path=captured_path,
+            commission_ledger_path=ledger_path,
+            sleep_fn=lambda _seconds: None,
+        )
+
+    first_execution = _execution(exec_id="exec-1")
+    first_commission = _commission(exec_id="exec-1")
+    _run(_fill(broker_exec_fills=[{"exec_id": "exec-1", "shares": 1.0}]), first_execution, first_commission)
+
+    second_execution = _execution(exec_id="exec-2")
+    second_commission = _commission(exec_id="exec-2", commission=55.0)
+    _run(_fill(broker_exec_fills=[{"exec_id": "exec-2", "shares": 1.0}]), second_execution, second_commission)
+
+    ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+    assert ledger["commission_count"] == 2
+    exec_ids = {row["exec_id"] for row in ledger["commissions"]}
+    assert exec_ids == {"exec-1", "exec-2"}
