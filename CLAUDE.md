@@ -118,6 +118,23 @@ Until the first bounded Live pilot reaches a reconciled terminal outcome:
 11. Do not wait for the user to remember non-code prerequisites.
 12. Continue autonomously until a user action is genuinely unavoidable.
 
+### Proactive autonomous-completion principles (2026-12-12, user-confirmed)
+
+After repeated instances of Claude Code only reacting to problems once asked, rather than surfacing and resolving them earlier, the user required these eight principles be followed going forward, within all existing approval boundaries above:
+
+1. Always track the remaining steps to completion and their priority, not just the task directly in front of you.
+2. Do not wait for a problem to surface; proactively and thoroughly check related areas before being asked.
+3. Among problems found, resolve the ones blocking completion first.
+4. Within already-approved scope, keep working and verifying autonomously without re-asking for each step.
+5. Do not repeat the same monitoring, investigation, or verification without a new purpose.
+6. Do not leave an unresolved problem sitting idle; always state the next concrete step needed to resolve it.
+7. Only interrupt the user when their own action or approval is genuinely required.
+8. Prioritize concrete progress toward completion over status narration.
+
+**Why:** 2026-12-12 — the user pointed out that Claude Code repeatedly discovered problems (e.g. the AAPL FX-gap, the Windows auto-reboot incidents) only when asked for a status report, despite the evidence already sitting in monitor logs for days or weeks; known-but-unresolved CRITICAL items were not being proactively escalated or resolved.
+
+**How to apply:** Every status report should also surface still-unresolved known issues (not just new ones) with a concrete recommended next step, not just what was explicitly asked about. Do not treat "no new problems since last check" as equivalent to "nothing to report" when an old unresolved item remains.
+
 ## Trading safety invariants
 
 - Paper and Live must remain explicitly separated.
@@ -176,3 +193,10 @@ Otherwise continue autonomously.
 - Are facts separated from assumptions?
 - Are trading safety invariants preserved?
 - If the action is consequential, are all mandatory gates green rather than merely a high completion percentage?
+- Do I know the full remaining path to completion and its priority order, not just the immediate task?
+- Have I proactively checked related areas instead of waiting for a problem to surface?
+- Am I resolving the problem that most blocks completion first, rather than the most convenient one?
+- Within already-approved scope, is there more I can do myself before stopping?
+- Am I about to repeat a monitoring/investigation/verification step without a new reason to?
+- Does every known unresolved problem have a stated next concrete step, rather than sitting idle?
+- Is this report adding concrete progress, or just narrating work already done?
