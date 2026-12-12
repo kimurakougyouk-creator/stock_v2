@@ -12,33 +12,36 @@ which stays queryable far longer than the live executions feed. No rate is
 ever guessed: a missing or stale historical bar fails closed with no ledger
 change. No broker order is created, changed, cancelled, or transmitted.
 
-Three additional safeguards, added after independent (Codex) review of the
-first version:
+Safeguards, hardened across two rounds of independent (Codex) review:
 
 1. ``created_at`` is cross-checked against any independent broker execution
    time this repository can still find -- a live ``reqExecutions`` row, or a
    durably captured broker-provenance row from ``strategy_broker_provenance``
    -- using the same tolerance that module already established
    (``MAX_LOCAL_VS_BROKER_TIMESTAMP_SKEW_SECONDS``). A disagreement beyond
-   that tolerance fails closed. When no independent evidence exists at all
-   (the expected case for a row old enough that ``ibkr_execution_reconcile``
-   itself could not recover it), that is recorded honestly on the written
-   row rather than silently treated as confirmed.
-2. The ledger file's exact bytes are snapshotted before the (network-bound)
-   historical FX lookup and re-checked immediately before writing; any
-   change in between aborts with no write, since the in-memory row index
-   this function computed could otherwise silently clobber a concurrent
-   change.
-3. The broker must currently report a non-zero quantity for the ticker
-   before this tool will touch it. A flat/closed position belongs to the
-   closed-position repair tool (``ibkr_closed_spy_fx_ledger_repair``-style),
-   not this one.
+   that tolerance fails closed. **When no independent evidence exists at
+   all, this now also fails closed with no write** (round 2: the first
+   version recorded that absence honestly but still proceeded; Codex's
+   second review asked that a fill time with zero independent corroboration
+   never be trusted enough to write a rate).
+2. An exclusive lock file guards the entire read-check-write sequence
+   against a concurrent run of this same tool, and the ledger's exact bytes
+   are additionally snapshotted before the network-bound historical FX
+   lookup and re-checked immediately before writing; either a held lock or
+   a byte mismatch aborts with no write, since the in-memory row index this
+   function computed could otherwise silently clobber a concurrent change
+   from any writer, locked or not.
+3. The broker must currently report a non-zero quantity for the ticker,
+   checked both before the (network-bound) FX lookup and again immediately
+   before writing. A flat/closed position belongs to the closed-position
+   repair tool (``ibkr_closed_spy_fx_ledger_repair``-style), not this one.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 from typing import Callable
 
@@ -193,6 +196,23 @@ def _broker_quantity(account: IbkrPaperAccountSnapshot, *, symbol: str) -> float
     return float(matches[0].quantity)
 
 
+def _try_acquire_lock(lock_path: Path) -> bool:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        return False
+    os.close(fd)
+    return True
+
+
+def _release_lock(lock_path: Path) -> None:
+    try:
+        lock_path.unlink()
+    except OSError:
+        pass
+
+
 def backfill_open_position_historical_fx(
     *,
     ticker: str,
@@ -205,6 +225,41 @@ def backfill_open_position_historical_fx(
     execution_snapshot_provider: ExecutionSnapshotProvider = preview_ibkr_paper_execution_snapshot,
     account_snapshot_provider: AccountSnapshotProvider = preview_ibkr_paper_account_snapshot,
     captured_evidence_path: Path = DEFAULT_CAPTURED_EVIDENCE_PATH,
+) -> HistoricalFxBackfillResult:
+    lock_path = order_log_path.parent / f"{order_log_path.name}.fxbackfill.lock"
+    if not _try_acquire_lock(lock_path):
+        return HistoricalFxBackfillResult(
+            False, "ledger is locked by a concurrent historical FX backfill run"
+        )
+    try:
+        return _backfill_open_position_historical_fx_locked(
+            ticker=ticker,
+            side=side,
+            order_log_path=order_log_path,
+            backup_dir=backup_dir,
+            settings=settings,
+            max_age_seconds=max_age_seconds,
+            fx_rate_provider=fx_rate_provider,
+            execution_snapshot_provider=execution_snapshot_provider,
+            account_snapshot_provider=account_snapshot_provider,
+            captured_evidence_path=captured_evidence_path,
+        )
+    finally:
+        _release_lock(lock_path)
+
+
+def _backfill_open_position_historical_fx_locked(
+    *,
+    ticker: str,
+    side: str,
+    order_log_path: Path,
+    backup_dir: Path,
+    settings: PlatformSettings,
+    max_age_seconds: float,
+    fx_rate_provider: FxRateProvider,
+    execution_snapshot_provider: ExecutionSnapshotProvider,
+    account_snapshot_provider: AccountSnapshotProvider,
+    captured_evidence_path: Path,
 ) -> HistoricalFxBackfillResult:
     original_text = order_log_path.read_text(encoding="utf-8") if order_log_path.exists() else ""
     records = _parse_jsonl(original_text)
@@ -232,17 +287,17 @@ def backfill_open_position_historical_fx(
         )
 
     index, record = matches[0]
+    symbol = _symbol_for_ticker(ticker)
 
-    # Safeguard 3: refuse a flat/closed position. This tool is for an open
-    # position only; a closed one belongs to the closed-position repair tool.
+    # Safeguard 3 (pre-check): refuse a flat/closed position. This tool is
+    # for an open position only; a closed one belongs to the closed-position
+    # repair tool.
     account = account_snapshot_provider()
     if not account.ready:
         return HistoricalFxBackfillResult(
             False, "broker Paper account snapshot is not ready"
         )
-    symbol = _symbol_for_ticker(ticker)
-    broker_quantity = _broker_quantity(account, symbol=symbol)
-    if broker_quantity == 0.0:
+    if _broker_quantity(account, symbol=symbol) == 0.0:
         return HistoricalFxBackfillResult(
             False,
             f"{ticker} is broker-flat (quantity 0); this tool only repairs an "
@@ -262,29 +317,33 @@ def backfill_open_position_historical_fx(
         ) from exc
 
     # Safeguard 1: cross-check created_at against any independent broker
-    # execution-time evidence this repository can still find.
+    # execution-time evidence this repository can still find. Round 2 of
+    # independent review: when no such evidence exists at all, refuse to
+    # write rather than trusting created_at alone -- checked before the
+    # (network-bound) FX lookup so an unconfirmable row never reaches it.
     execution_snapshot = execution_snapshot_provider()
     broker_epoch, evidence_source = _independent_broker_execution_epoch(
         record,
         execution_snapshot=execution_snapshot,
         captured_evidence_path=captured_evidence_path,
     )
+    if broker_epoch is None:
+        return HistoricalFxBackfillResult(
+            False,
+            "no independent broker execution-time evidence exists to confirm "
+            f"created_at; refusing to write a rate ({evidence_source})",
+        )
     local_epoch = created_at.timestamp()
-    if broker_epoch is not None:
-        skew = abs(local_epoch - broker_epoch)
-        if skew > MAX_LOCAL_VS_BROKER_TIMESTAMP_SKEW_SECONDS:
-            raise HistoricalFxBackfillError(
-                "target row created_at differs from independently verified broker "
-                f"execution time by {skew:.0f}s, exceeding the "
-                f"{MAX_LOCAL_VS_BROKER_TIMESTAMP_SKEW_SECONDS:.0f}s tolerance"
-            )
-        timestamp_evidence = (
-            f"created_at cross-checked against {evidence_source}; skew {skew:.1f}s"
+    skew = abs(local_epoch - broker_epoch)
+    if skew > MAX_LOCAL_VS_BROKER_TIMESTAMP_SKEW_SECONDS:
+        raise HistoricalFxBackfillError(
+            "target row created_at differs from independently verified broker "
+            f"execution time by {skew:.0f}s, exceeding the "
+            f"{MAX_LOCAL_VS_BROKER_TIMESTAMP_SKEW_SECONDS:.0f}s tolerance"
         )
-    else:
-        timestamp_evidence = (
-            f"created_at used as the fill-time anchor as-is; {evidence_source}"
-        )
+    timestamp_evidence = (
+        f"created_at cross-checked against {evidence_source}; skew {skew:.1f}s"
+    )
 
     zone = account_zone(settings)
     local_created_at = created_at.astimezone(zone)
@@ -307,9 +366,11 @@ def backfill_open_position_historical_fx(
             timestamp_evidence=timestamp_evidence,
         )
 
-    # Safeguard 2: the FX lookup above was network-bound; refuse to write if
-    # the ledger changed underneath us while that call was in flight, rather
-    # than blindly overwriting with our now-stale in-memory row index.
+    # Safeguard 2/3 (re-check): the FX lookup above was network-bound.
+    # Refuse to write if the ledger changed underneath us, or if the broker
+    # position went flat, while that call was in flight -- rather than
+    # blindly overwriting with our now-stale in-memory row index or
+    # repairing a position that is no longer open.
     current_text = (
         order_log_path.read_text(encoding="utf-8") if order_log_path.exists() else ""
     )
@@ -318,6 +379,14 @@ def backfill_open_position_historical_fx(
             False,
             "active ledger changed while the historical FX rate was being "
             "retrieved; refusing to overwrite",
+            timestamp_evidence=timestamp_evidence,
+        )
+    recheck_account = account_snapshot_provider()
+    if not recheck_account.ready or _broker_quantity(recheck_account, symbol=symbol) == 0.0:
+        return HistoricalFxBackfillResult(
+            False,
+            f"{ticker} broker position is no longer confirmed open as of the "
+            "re-check immediately before writing; refusing to overwrite",
             timestamp_evidence=timestamp_evidence,
         )
 

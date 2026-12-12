@@ -144,7 +144,7 @@ def _run(
         backup_dir=tmp_path / "backups",
         fx_rate_provider=fx_rate_provider or (lambda **_: _ready_evidence()),
         execution_snapshot_provider=execution_snapshot_provider
-        or (lambda: _empty_execution_snapshot()),
+        or (lambda: _execution_snapshot_with()),
         account_snapshot_provider=account_snapshot_provider
         or (lambda: _open_account()),
         captured_evidence_path=tmp_path / "broker_provenance_captured_evidence.jsonl",
@@ -168,7 +168,7 @@ def test_persists_genuine_historical_rate_with_backup(tmp_path):
     assert result.order_sent is False
     assert result.backup_path is not None
     assert result.backup_path.read_text(encoding="utf-8") == before
-    assert "no independent broker execution-time evidence" in result.timestamp_evidence
+    assert "live broker execution snapshot" in result.timestamp_evidence
 
     repaired = [
         json.loads(line) for line in ledger.read_text(encoding="utf-8").splitlines()
@@ -312,6 +312,22 @@ def test_captured_provenance_evidence_is_used_when_live_snapshot_is_empty(tmp_pa
     assert "durably captured broker-provenance evidence" in result.timestamp_evidence
 
 
+def test_no_independent_evidence_refuses_without_mutation(tmp_path):
+    ledger = tmp_path / "paper_orders.jsonl"
+    _write(ledger, [_buy()])
+    before = ledger.read_text(encoding="utf-8")
+
+    result = _run(
+        ledger,
+        tmp_path,
+        execution_snapshot_provider=lambda: _empty_execution_snapshot(),
+    )
+
+    assert result.changed is False
+    assert "no independent broker execution-time evidence exists" in result.reason
+    assert ledger.read_text(encoding="utf-8") == before
+
+
 def test_broker_execution_time_far_from_created_at_fails_closed(tmp_path):
     ledger = tmp_path / "paper_orders.jsonl"
     _write(ledger, [_buy()])
@@ -380,3 +396,64 @@ def test_account_snapshot_not_ready_refuses_without_mutation(tmp_path):
     assert result.changed is False
     assert "not ready" in result.reason
     assert ledger.read_text(encoding="utf-8") == before
+
+
+def test_position_closed_during_fx_lookup_aborts_without_overwrite(tmp_path):
+    ledger = tmp_path / "paper_orders.jsonl"
+    _write(ledger, [_buy()])
+    before = ledger.read_text(encoding="utf-8")
+    calls = {"count": 0}
+
+    def flaky_account_provider():
+        calls["count"] += 1
+        # Open on the pre-check (before the FX lookup), flat on the
+        # re-check (immediately before writing) -- simulates the position
+        # being closed out while the network-bound FX lookup was in flight.
+        return _open_account(quantity=1.0 if calls["count"] == 1 else 0.0)
+
+    result = _run(ledger, tmp_path, account_snapshot_provider=flaky_account_provider)
+
+    assert result.changed is False
+    assert "no longer confirmed open" in result.reason
+    assert ledger.read_text(encoding="utf-8") == before
+
+
+# --- Lock guarding the whole read-check-write sequence -----------------------
+
+
+def test_held_lock_refuses_without_mutation(tmp_path):
+    ledger = tmp_path / "paper_orders.jsonl"
+    _write(ledger, [_buy()])
+    before = ledger.read_text(encoding="utf-8")
+    lock_path = tmp_path / "paper_orders.jsonl.fxbackfill.lock"
+    lock_path.write_text("", encoding="utf-8")
+
+    result = _run(ledger, tmp_path)
+
+    assert result.changed is False
+    assert "locked" in result.reason
+    assert ledger.read_text(encoding="utf-8") == before
+    # A lock this function did not acquire must not be cleaned up by it.
+    assert lock_path.exists()
+
+
+def test_lock_is_released_after_a_successful_run(tmp_path):
+    ledger = tmp_path / "paper_orders.jsonl"
+    _write(ledger, [_buy()])
+    lock_path = tmp_path / "paper_orders.jsonl.fxbackfill.lock"
+
+    result = _run(ledger, tmp_path)
+
+    assert result.changed is True
+    assert not lock_path.exists()
+
+
+def test_lock_is_released_after_a_refused_run(tmp_path):
+    ledger = tmp_path / "paper_orders.jsonl"
+    _write(ledger, [_buy()])
+    lock_path = tmp_path / "paper_orders.jsonl.fxbackfill.lock"
+
+    result = _run(ledger, tmp_path, fx_rate_provider=lambda **_: _not_ready_evidence())
+
+    assert result.changed is False
+    assert not lock_path.exists()
