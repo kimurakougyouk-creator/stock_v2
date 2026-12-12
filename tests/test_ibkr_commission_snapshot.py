@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -196,22 +197,37 @@ def test_commission_ledger_conflicting_exec_id_fails_closed(tmp_path):
 # tests cover the lock added to close that gap.
 
 
+def _open_and_lock_as_another_writer(ledger_path):
+    """Open and OS-lock a genuinely separate file descriptor on the same
+    lock file, simulating another live process already holding it. An
+    independent ``os.open`` call gets its own file descriptor/handle, so
+    ``fcntl.flock``/``msvcrt.locking`` on it is a real, independent
+    acquisition that can genuinely conflict with -- not merely alias --
+    whatever ``persist_commission_ledger`` later opens for itself.
+    """
+    lock_path = module._commission_ledger_lock_path(ledger_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(str(lock_path), os.O_RDWR | os.O_CREAT)
+    assert module._lock_commission_ledger_nonblocking(descriptor)
+    return descriptor
+
+
 def test_persist_commission_ledger_retries_through_brief_lock_contention(tmp_path):
     ledger = tmp_path / "commission_ledger.json"
-    lock_path = module._commission_ledger_lock_path(ledger)
-    # Simulate another writer already holding the lock when this call starts.
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    import os
-    os.close(os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    # Simulate another writer already holding the (real OS-level) lock
+    # when this call starts.
+    other_descriptor = _open_and_lock_as_another_writer(ledger)
 
     sleeps: list[float] = []
 
     def fake_sleep(seconds: float) -> None:
         sleeps.append(seconds)
         if len(sleeps) == 2:
-            # The other writer releases the lock partway through our retry
-            # budget, exactly as a brief, real overlap would resolve.
-            module._release_commission_ledger_lock(ledger)
+            # The other writer finishes and releases the lock partway
+            # through our retry budget, exactly as a brief, real overlap
+            # would resolve.
+            module._unlock_commission_ledger(other_descriptor)
+            os.close(other_descriptor)
 
     snapshot = module.IbkrPaperCommissionSnapshot(
         connected=True,
@@ -231,59 +247,86 @@ def test_persist_commission_ledger_retries_through_brief_lock_contention(tmp_pat
     payload = __import__("json").loads(ledger.read_text(encoding="utf-8"))
     assert payload["commission_count"] == 1
     assert len(sleeps) == 2
-    # The lock must be released again after a successful write, not left
-    # behind to block every future writer.
-    assert not lock_path.exists()
 
 
 def test_persist_commission_ledger_raises_timeout_when_lock_never_clears(tmp_path):
-    import os
     import pytest
 
     ledger = tmp_path / "commission_ledger.json"
-    lock_path = module._commission_ledger_lock_path(ledger)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    os.close(os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-
-    snapshot = module.IbkrPaperCommissionSnapshot(
-        connected=True,
-        endpoint_port=4002,
-        commissions=(_row("exec-1", commission=1.25),),
-        order_sent=False,
-    )
-
-    with pytest.raises(TimeoutError, match="locked"):
-        module.persist_commission_ledger(
-            snapshot,
-            ledger_path=ledger,
-            lock_retry_attempts=3,
-            lock_retry_interval_seconds=0.0,
-            sleep_fn=lambda _seconds: None,
+    other_descriptor = _open_and_lock_as_another_writer(ledger)
+    try:
+        snapshot = module.IbkrPaperCommissionSnapshot(
+            connected=True,
+            endpoint_port=4002,
+            commissions=(_row("exec-1", commission=1.25),),
+            order_sent=False,
         )
 
-    # Never written to, and the pre-existing (other writer's) lock file is
-    # left exactly as it was -- this caller must not release a lock it
-    # never actually acquired.
-    assert not ledger.exists()
-    assert lock_path.exists()
+        with pytest.raises(TimeoutError, match="locked"):
+            module.persist_commission_ledger(
+                snapshot,
+                ledger_path=ledger,
+                lock_retry_attempts=3,
+                lock_retry_interval_seconds=0.0,
+                sleep_fn=lambda _seconds: None,
+            )
+
+        # Never written to -- the other writer's lock was never touched.
+        assert not ledger.exists()
+    finally:
+        module._unlock_commission_ledger(other_descriptor)
+        os.close(other_descriptor)
 
 
-def test_persist_commission_ledger_reclaims_a_lock_abandoned_by_a_crashed_writer(
+def test_persist_commission_ledger_stays_blocked_by_a_live_holder_no_matter_how_long(
     tmp_path,
 ):
-    # A writer that crashed or was killed mid-write leaves its lock file
-    # behind forever -- there is no process left to release it, and no
-    # separate monitor retries this later for the automatic per-fill
-    # caller. Without staleness detection, that single abandoned lock
-    # would permanently block every future writer, manual and automatic
-    # alike. A lock file far older than any real write should ever take
-    # must be reclaimed instead.
-    import os
+    # Codex finding on PR #386: a time-based staleness override let a
+    # second writer acquire the lock after a fixed interval even while
+    # the original holder was still genuinely alive -- exactly the race
+    # the lock exists to prevent. There must be no such override: a real
+    # OS-level lock held by a live process stays held, regardless of how
+    # much (simulated) time has passed.
+    import pytest
 
     ledger = tmp_path / "commission_ledger.json"
-    lock_path = module._commission_ledger_lock_path(ledger)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    os.close(os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    other_descriptor = _open_and_lock_as_another_writer(ledger)
+    try:
+        snapshot = module.IbkrPaperCommissionSnapshot(
+            connected=True,
+            endpoint_port=4002,
+            commissions=(_row("exec-1", commission=1.25),),
+            order_sent=False,
+        )
+        # A long bounded retry budget with no sleep: if any time-based
+        # staleness logic still existed, enough "elapsed" retries would
+        # eventually let this through. It must not.
+        with pytest.raises(TimeoutError, match="locked"):
+            module.persist_commission_ledger(
+                snapshot,
+                ledger_path=ledger,
+                lock_retry_attempts=50,
+                lock_retry_interval_seconds=0.0,
+                sleep_fn=lambda _seconds: None,
+            )
+        assert not ledger.exists()
+    finally:
+        module._unlock_commission_ledger(other_descriptor)
+        os.close(other_descriptor)
+
+
+def test_persist_commission_ledger_recovers_automatically_when_the_lock_holder_crashes(
+    tmp_path,
+):
+    # The mirror image of the above: when the holding process is gone --
+    # not merely slow -- the next writer must succeed immediately, with
+    # no manual staleness window to wait out. Closing a locked descriptor
+    # without unlocking it first is exactly what happens when a process
+    # crashes or is killed: the OS closes all of its descriptors and
+    # releases every lock held through them.
+    ledger = tmp_path / "commission_ledger.json"
+    crashed_descriptor = _open_and_lock_as_another_writer(ledger)
+    os.close(crashed_descriptor)  # crash: no _unlock_commission_ledger call
 
     snapshot = module.IbkrPaperCommissionSnapshot(
         connected=True,
@@ -292,64 +335,21 @@ def test_persist_commission_ledger_reclaims_a_lock_abandoned_by_a_crashed_writer
         order_sent=False,
     )
 
-    # Simulate the lock being 10 minutes old (well past the 300s default)
-    # without actually sleeping in the test.
     module.persist_commission_ledger(
         snapshot,
         ledger_path=ledger,
         lock_retry_attempts=1,
-        lock_stale_after_seconds=300.0,
-        now_fn=lambda: lock_path.stat().st_mtime + 600.0,
+        sleep_fn=lambda _seconds: None,
     )
 
     payload = __import__("json").loads(ledger.read_text(encoding="utf-8"))
     assert payload["commission_count"] == 1
-    # Reclaimed and then released again after this (successful) write --
-    # not left behind for the next writer either.
-    assert not lock_path.exists()
-
-
-def test_persist_commission_ledger_does_not_reclaim_a_lock_that_is_merely_young(
-    tmp_path,
-):
-    # The mirror image of the above: a lock that is still well within the
-    # staleness window must be treated as genuinely held, not reclaimed
-    # just because another writer happens to be retrying.
-    import os
-    import pytest
-
-    ledger = tmp_path / "commission_ledger.json"
-    lock_path = module._commission_ledger_lock_path(ledger)
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    os.close(os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
-
-    snapshot = module.IbkrPaperCommissionSnapshot(
-        connected=True,
-        endpoint_port=4002,
-        commissions=(_row("exec-1", commission=1.25),),
-        order_sent=False,
-    )
-
-    with pytest.raises(TimeoutError, match="locked"):
-        module.persist_commission_ledger(
-            snapshot,
-            ledger_path=ledger,
-            lock_retry_attempts=2,
-            lock_retry_interval_seconds=0.0,
-            lock_stale_after_seconds=300.0,
-            now_fn=lambda: lock_path.stat().st_mtime + 1.0,
-            sleep_fn=lambda _seconds: None,
-        )
-
-    assert not ledger.exists()
-    assert lock_path.exists()
 
 
 def test_persist_commission_ledger_releases_lock_after_a_conflict(tmp_path):
     import pytest
 
     ledger = tmp_path / "commission_ledger.json"
-    lock_path = module._commission_ledger_lock_path(ledger)
     first = module.IbkrPaperCommissionSnapshot(
         connected=True,
         endpoint_port=4002,
@@ -369,16 +369,17 @@ def test_persist_commission_ledger_releases_lock_after_a_conflict(tmp_path):
 
     # A failed (conflicting) write must still release the lock -- otherwise
     # one conflict would permanently jam every future writer, including the
-    # manual ibkr_commission_evidence_once.sh path.
-    assert not lock_path.exists()
-    # And a third, non-conflicting write must still be able to proceed.
+    # manual ibkr_commission_evidence_once.sh path. Proven by a third,
+    # non-conflicting write still being able to proceed immediately.
     third = module.IbkrPaperCommissionSnapshot(
         connected=True,
         endpoint_port=4002,
         commissions=(_row("exec-2", commission=2.5),),
         order_sent=False,
     )
-    module.persist_commission_ledger(third, ledger_path=ledger)
+    module.persist_commission_ledger(
+        third, ledger_path=ledger, lock_retry_attempts=1
+    )
     payload = __import__("json").loads(ledger.read_text(encoding="utf-8"))
     assert payload["commission_count"] == 2
 

@@ -1285,7 +1285,17 @@ def test_capture_never_raises_when_the_ledger_lock_is_held_by_another_writer(
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     import os
 
-    os.close(os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    import ai_asset_platform.brokers.ibkr_commission_snapshot as commission_snapshot_module
+
+    # A genuinely separate file descriptor, OS-locked, simulating another
+    # live writer -- not merely a sentinel file's existence, which the
+    # real persist_commission_ledger no longer checks (Codex finding on
+    # PR #386 round 3: a time-based staleness override on a sentinel file
+    # let a second writer preempt a still-alive holder).
+    other_descriptor = os.open(str(lock_path), os.O_RDWR | os.O_CREAT)
+    assert commission_snapshot_module._lock_commission_ledger_nonblocking(
+        other_descriptor
+    )
 
     execution_row = _execution()
     commission_row = _commission()
@@ -1332,6 +1342,9 @@ def test_capture_never_raises_when_the_ledger_lock_is_held_by_another_writer(
         for line in captured_path.read_text(encoding="utf-8").strip().splitlines()
     ]
     assert saved[-1]["commission"] is not None
+
+    commission_snapshot_module._unlock_commission_ledger(other_descriptor)
+    os.close(other_descriptor)
 
 
 def test_capture_persists_execution_row_even_if_a_later_attempt_raises(tmp_path, monkeypatch):

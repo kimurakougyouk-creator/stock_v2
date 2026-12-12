@@ -5,6 +5,7 @@ import os
 
 import ai_asset_platform.execution.ibkr_signal_runtime as module
 import ai_asset_platform.execution.strategy_broker_provenance as provenance_module
+import ai_asset_platform.brokers.ibkr_commission_snapshot as commission_snapshot_module
 from ai_asset_platform.brokers.ibkr_commission_snapshot import (
     IbkrCommissionEvidence,
     IbkrPaperCommissionSnapshot,
@@ -148,7 +149,15 @@ def test_best_effort_capture_retries_the_whole_call_until_a_transient_ledger_loc
     ledger_path = tmp_path / "commission_ledger.json"
     lock_path = ledger_path.parent / f"{ledger_path.name}.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    os.close(os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+    # A genuinely separate, OS-locked file descriptor, simulating another
+    # live writer -- not merely a sentinel file's existence, which the
+    # real persist_commission_ledger no longer checks (Codex finding on
+    # PR #386 round 3: removed the time-based staleness override that
+    # could preempt a still-alive holder).
+    other_descriptor = os.open(str(lock_path), os.O_RDWR | os.O_CREAT)
+    assert commission_snapshot_module._lock_commission_ledger_nonblocking(
+        other_descriptor
+    )
 
     monkeypatch.setattr(
         provenance_module, "preview_ibkr_paper_execution_snapshot",
@@ -189,7 +198,8 @@ def test_best_effort_capture_retries_the_whole_call_until_a_transient_ledger_loc
     def fake_sleep(seconds: float) -> None:
         release_after["attempts"] += 1
         if release_after["attempts"] == 1:
-            lock_path.unlink()
+            commission_snapshot_module._unlock_commission_ledger(other_descriptor)
+            os.close(other_descriptor)
 
     module._best_effort_capture_broker_provenance_evidence(
         _natural_fill(),
@@ -199,7 +209,6 @@ def test_best_effort_capture_retries_the_whole_call_until_a_transient_ledger_loc
     )
 
     assert release_after["attempts"] == 1
-    assert not lock_path.exists()
     ledger = __import__("json").loads(ledger_path.read_text(encoding="utf-8"))
     assert ledger["commission_count"] == 1
     assert ledger["commissions"][0]["exec_id"] == "exec-1"
