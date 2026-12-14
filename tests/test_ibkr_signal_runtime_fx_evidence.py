@@ -38,6 +38,28 @@ def test_capture_account_fx_rate_accepts_composed_broker_evidence(monkeypatch):
     assert observed["reference_timestamp"] is not None
 
 
+def test_capture_account_fx_rate_normalizes_a_timezone_less_broker_time(monkeypatch):
+    """Reproduces the real 2026-12-14 AAPL SELL: IBKR's own execDetails
+    ``time`` had no trailing timezone token and a double space between date
+    and time. Before this fix, the reference timestamp (and therefore the
+    whole capture) silently returned None for every single fill on this
+    account/Gateway, not just a transient failure."""
+    monkeypatch.setattr(module, "SETTINGS", SimpleNamespace(account_currency="JPY"))
+    observed = {}
+
+    def _fetch(**kwargs):
+        observed.update(kwargs)
+        return SimpleNamespace(ready=True, rate=161.819, source="HISTORICAL_MIDPOINT")
+
+    monkeypatch.setattr(module, "preview_ibkr_paper_fx_rate", _fetch)
+    rate = module._capture_account_fx_rate(
+        "USD", execution_time="20261214  23:40:58"
+    )
+    assert rate == 161.819
+    assert observed["end_datetime"] == "20261214 23:40:58 Asia/Tokyo"
+    assert observed["reference_timestamp"] == 1797259258.0
+
+
 def test_capture_account_fx_rate_fails_closed_without_evidence(monkeypatch):
     monkeypatch.setattr(module, "SETTINGS", SimpleNamespace(account_currency="JPY"))
     monkeypatch.setattr(

@@ -537,6 +537,43 @@ def test_foreign_currency_fill_fx_rate_mismatch_fails_closed():
     )
 
 
+def test_foreign_currency_fill_fx_fetch_uses_normalized_broker_execution_time():
+    """Reproduces the real 2026-12-14 AAPL SELL exec time, which IBKR
+    returned with no trailing timezone token and a double space between
+    date and time. The independent FX re-check must still anchor to it
+    correctly and must not hand the broker-facing fetcher the raw,
+    broker-rejected string."""
+    observed = {}
+
+    def _fetch(base_currency, quote_currency, reference_timestamp, end_datetime):
+        observed["end_datetime"] = end_datetime
+        observed["reference_timestamp"] = reference_timestamp
+        return 161.819
+
+    result = _verify(
+        [
+            _fill(
+                ticker="AAPL",
+                currency="USD",
+                fx_to_account_rate=161.819,
+                created_at="2026-12-14T23:40:59+09:00",
+            )
+        ],
+        execution_snapshot=_execution_snapshot(
+            _execution(symbol="AAPL", currency="USD", time="20261214  23:40:58")
+        ),
+        commission_snapshot=_commission_snapshot(_commission(currency="USD")),
+        local_commission_report=_local_commission_report(
+            _local_commission(currency="USD")
+        ),
+        account_currency="JPY",
+        fx_rate_fetcher=_fetch,
+    )
+    assert result.verified is True
+    assert observed["end_datetime"] == "20261214 23:40:58 Asia/Tokyo"
+    assert observed["reference_timestamp"] == 1797259258.0
+
+
 def test_foreign_currency_fill_missing_broker_fx_evidence_fails_closed():
     result = _verify(
         [
