@@ -53,6 +53,7 @@ from ai_asset_platform.brokers.ibkr_fx_historical import (
 from ai_asset_platform.core.settings import SETTINGS
 from ai_asset_platform.execution.ibkr_execution_reconcile import (
     _execution_reference_timestamp,
+    _normalized_execution_time,
 )
 from ai_asset_platform.reports.strategy_profitability_evidence import (
     DEFAULT_COMMISSION_REPORT_PATH,
@@ -456,7 +457,9 @@ def verify_broker_provenance_for_strategy_fills(
                 )
                 continue
             if first_execution_time is None:
-                first_execution_time = execution.time
+                first_execution_time = (
+                    _normalized_execution_time(execution.time) or execution.time
+                )
             completed_order = completed_orders_by_perm_id.get(execution.perm_id)
             if completed_order is None:
                 fill_blocked = True

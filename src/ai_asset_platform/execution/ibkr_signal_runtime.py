@@ -21,6 +21,7 @@ from ai_asset_platform.execution.broker_position_guard import evaluate_broker_po
 from ai_asset_platform.execution.confirmed_fill_evidence import confirmed_fill_from_broker_result
 from ai_asset_platform.execution.ibkr_execution_reconcile import (
     _execution_reference_timestamp,
+    _normalized_execution_time,
 )
 from ai_asset_platform.execution.legacy_fill_sync import record_confirmed_fill
 from ai_asset_platform.execution.service import ExecutionService
@@ -218,13 +219,16 @@ def _capture_account_fx_rate(
     reference_timestamp = (
         _execution_reference_timestamp(execution_time) if execution_time else None
     )
-    if reference_timestamp is None:
+    normalized_end_datetime = (
+        _normalized_execution_time(execution_time) if execution_time else None
+    )
+    if reference_timestamp is None or normalized_end_datetime is None:
         return None
     try:
         snapshot = preview_ibkr_paper_fx_rate(
             base_currency=instrument,
             quote_currency=account,
-            end_datetime=str(execution_time).strip(),
+            end_datetime=normalized_end_datetime,
             reference_timestamp=reference_timestamp,
         )
     except Exception:
