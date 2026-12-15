@@ -35,6 +35,7 @@ class IbkrExecutionEvidence:
     local_symbol: str | None = None
     expiry: str | None = None
     multiplier: str | None = None
+    order_ref: str | None = None
 
 
 @dataclass(frozen=True)
@@ -92,6 +93,7 @@ class _ExecutionSnapshotProbe(EWrapper, EClient):
         local_symbol = str(getattr(contract, "localSymbol", "") or "").strip().upper() or None
         expiry = str(getattr(contract, "lastTradeDateOrContractMonth", "") or "").strip() or None
         multiplier = str(getattr(contract, "multiplier", "") or "").strip() or None
+        order_ref = str(getattr(execution, "orderRef", "") or "").strip() or None
         self.executions.append(
             IbkrExecutionEvidence(
                 exec_id=str(getattr(execution, "execId", "") or "").strip(),
@@ -115,6 +117,7 @@ class _ExecutionSnapshotProbe(EWrapper, EClient):
                 local_symbol=local_symbol,
                 expiry=expiry,
                 multiplier=multiplier,
+                order_ref=order_ref,
             )
         )
 
@@ -201,7 +204,8 @@ def main() -> int:
             f"sec_type={item.sec_type or 'UNKNOWN'} side={item.side} qty={item.quantity:g} "
             f"price={item.price:g} currency={item.currency or 'UNKNOWN'} exchange={item.exchange or 'UNKNOWN'} "
             f"con_id={item.con_id or 'UNKNOWN'} expiry={item.expiry or 'UNKNOWN'} multiplier={item.multiplier or 'UNKNOWN'} "
-            f"order_id={item.order_id} perm_id={item.perm_id} exec_id={item.exec_id or 'UNKNOWN'} time={item.time or 'UNKNOWN'}"
+            f"order_id={item.order_id} perm_id={item.perm_id} exec_id={item.exec_id or 'UNKNOWN'} time={item.time or 'UNKNOWN'} "
+            f"order_ref={item.order_ref or 'UNKNOWN'}"
         )
     print("ERRORS          :", list(result.errors))
     print("REAL ORDER SENT : False")

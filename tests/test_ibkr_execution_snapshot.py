@@ -44,6 +44,48 @@ def test_exec_details_normalizes_broker_side_and_preserves_evidence():
     ]
 
 
+def test_exec_details_captures_order_ref_when_ibkr_returns_one():
+    probe = module._ExecutionSnapshotProbe()
+    contract = SimpleNamespace(symbol="AAPL", secType="STK", currency="USD", exchange="SMART")
+    execution = SimpleNamespace(
+        execId="abc.2",
+        orderId=4,
+        permId=88,
+        side="SLD",
+        shares=1,
+        price=250.0,
+        time="20261214 23:40:58",
+        acctNumber="DU123",
+        orderRef="signal-runner:AAPL:SELL:1:2026-12-14T23:40:58+09:00",
+    )
+
+    probe.execDetails(993, contract, execution)
+
+    assert probe.executions[0].order_ref == (
+        "signal-runner:AAPL:SELL:1:2026-12-14T23:40:58+09:00"
+    )
+
+
+def test_exec_details_order_ref_is_none_when_ibkr_returns_none():
+    probe = module._ExecutionSnapshotProbe()
+    contract = SimpleNamespace(symbol="AAPL", secType="STK", currency="USD", exchange="SMART")
+    execution = SimpleNamespace(
+        execId="abc.3",
+        orderId=5,
+        permId=89,
+        side="SLD",
+        shares=1,
+        price=250.0,
+        time="20261214 23:40:58",
+        acctNumber="DU123",
+        orderRef="",
+    )
+
+    probe.execDetails(993, contract, execution)
+
+    assert probe.executions[0].order_ref is None
+
+
 def test_exec_details_rejects_malformed_or_nonpositive_rows():
     probe = module._ExecutionSnapshotProbe()
     contract = SimpleNamespace(symbol="SPY", secType="STK", currency="USD", exchange="SMART")
