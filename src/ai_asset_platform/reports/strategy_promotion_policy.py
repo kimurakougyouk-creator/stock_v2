@@ -73,6 +73,18 @@ class StrategyPromotionPolicy:
     minimum_profit_factor: float | None = None
     minimum_observation_span_seconds: int | None = None
     maximum_evidence_age_seconds: int | None = None
+    # Fixed BEFORE evaluation begins (committed with the policy, never edited
+    # after seeing a result): which tickers and which time window a formal
+    # promotion decision may draw on. A trade outside this declared scope
+    # blocks PASS rather than being silently included or silently dropped --
+    # this is not a mechanism for excluding inconvenient trades; it is a
+    # pre-committed boundary that evaluation results can never widen or
+    # narrow after the fact. Historical/other-ticker fills outside this
+    # scope keep being independently monitored elsewhere (see
+    # ibkr_paper_operations_monitor.py), never deleted or hidden -- they are
+    # simply outside what THIS promotion decision is allowed to count.
+    evaluation_scope_tickers: tuple[str, ...] | None = None
+    evaluation_scope_start: str | None = None
 
 
 @dataclass(frozen=True)
@@ -479,6 +491,39 @@ def evaluate_strategy_promotion(
             raise StrategyPromotionPolicyError(
                 "realized_trades count does not match closed_trade_count"
             )
+
+        if policy.evaluation_scope_tickers is not None or policy.evaluation_scope_start is not None:
+            scope_tickers = (
+                {str(t).strip().upper() for t in policy.evaluation_scope_tickers}
+                if policy.evaluation_scope_tickers is not None
+                else None
+            )
+            scope_start = (
+                _parse_timestamp(policy.evaluation_scope_start, field="policy evaluation_scope_start")
+                if policy.evaluation_scope_start is not None
+                else None
+            )
+            for trade_index, trade in enumerate(trades, start=1):
+                if not isinstance(trade, dict):
+                    raise StrategyPromotionPolicyError(
+                        f"realized trade #{trade_index} is not an object"
+                    )
+                trade_ticker = str(trade.get("ticker", "")).strip().upper()
+                if scope_tickers is not None and trade_ticker not in scope_tickers:
+                    raise StrategyPromotionPolicyError(
+                        f"realized trade #{trade_index} ticker {trade_ticker!r} is "
+                        "outside the policy's declared evaluation_scope_tickers"
+                    )
+                if scope_start is not None:
+                    trade_sold_at = _parse_timestamp(
+                        trade.get("sold_at"),
+                        field=f"realized trade #{trade_index} sold_at",
+                    )
+                    if trade_sold_at < scope_start:
+                        raise StrategyPromotionPolicyError(
+                            f"realized trade #{trade_index} sold_at is before the "
+                            "policy's declared evaluation_scope_start"
+                        )
 
         trade_pnls: list[float] = []
         for trade_index, trade in enumerate(trades, start=1):
