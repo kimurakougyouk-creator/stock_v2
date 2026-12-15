@@ -621,16 +621,129 @@ def test_missing_order_intent_id_fails_closed():
     assert any("missing order_intent_id" in b for b in result.blockers)
 
 
-def test_not_ready_completed_order_snapshot_fails_closed():
+def test_not_ready_completed_order_snapshot_fails_closed_when_execution_has_no_order_ref():
+    # Updated behavior (2026-12-16, user-approved): an unready completed-order
+    # snapshot no longer blanket-fails every fill up front. It only fails the
+    # fills that actually need it -- i.e. whose execution record carries no
+    # usable orderRef of its own.
     result = _verify(
         [_fill()],
-        execution_snapshot=_execution_snapshot(_execution()),
+        execution_snapshot=_execution_snapshot(_execution()),  # no order_ref
         commission_snapshot=_commission_snapshot(_commission()),
         local_commission_report=_local_commission_report(_local_commission()),
         completed_order_snapshot=_completed_order_snapshot(_completed_order(), ready=False),
     )
     assert result.verified is False
-    assert "completed-order snapshot is not ready" in result.blockers[0]
+    assert any(
+        "no execution-record orderRef, and the broker completed-order snapshot "
+        "is not ready" in b
+        for b in result.blockers
+    )
+
+
+def test_execution_record_order_ref_verifies_even_when_completed_order_snapshot_is_not_ready():
+    # New behavior: IBKR's execDetails callback already carries orderRef
+    # (IbkrExecutionEvidence.order_ref). When it is present and matches the
+    # local order_intent_id, the fill is verified without needing the
+    # completed-order snapshot to be ready or to contain this order at all.
+    result = _verify(
+        [_fill()],
+        execution_snapshot=_execution_snapshot(_execution(order_ref=DEFAULT_INTENT_ID)),
+        commission_snapshot=_commission_snapshot(_commission()),
+        local_commission_report=_local_commission_report(_local_commission()),
+        completed_order_snapshot=_completed_order_snapshot(ready=False),
+    )
+    assert result.verified is True
+    assert result.blockers == ()
+
+
+def test_execution_record_order_ref_verifies_even_when_completed_order_snapshot_is_empty():
+    # Same as above but the completed-order snapshot IS ready, just empty --
+    # reproduces the real 2026-12-14 AAPL SELL, where reqCompletedOrders
+    # returned zero rows for a genuinely confirmed fill.
+    result = _verify(
+        [_fill()],
+        execution_snapshot=_execution_snapshot(_execution(order_ref=DEFAULT_INTENT_ID)),
+        commission_snapshot=_commission_snapshot(_commission()),
+        local_commission_report=_local_commission_report(_local_commission()),
+        completed_order_snapshot=_completed_order_snapshot(),
+    )
+    assert result.verified is True
+    assert result.blockers == ()
+
+
+def test_execution_record_order_ref_mismatch_fails_closed_even_without_completed_order():
+    # Case A failure mode: execDetails DID return an orderRef, but it does
+    # not match the local order_intent_id -- must fail closed exactly like
+    # the completed-order-sourced mismatch, never silently ignored.
+    result = _verify(
+        [_fill()],
+        execution_snapshot=_execution_snapshot(
+            _execution(order_ref="some-unrelated-manual-proof-trade")
+        ),
+        commission_snapshot=_commission_snapshot(_commission()),
+        local_commission_report=_local_commission_report(_local_commission()),
+        completed_order_snapshot=_completed_order_snapshot(),
+    )
+    assert result.verified is False
+    assert any(
+        "execution-record orderRef does not match the local order_intent_id" in b
+        for b in result.blockers
+    )
+
+
+def test_execution_order_ref_conflicting_with_completed_order_fails_closed():
+    # Both independent sources are present but disagree with each other --
+    # this must fail closed as an explicit conflict, never resolved by
+    # silently preferring one source over the other.
+    result = _verify(
+        [_fill()],
+        execution_snapshot=_execution_snapshot(_execution(order_ref=DEFAULT_INTENT_ID)),
+        commission_snapshot=_commission_snapshot(_commission()),
+        local_commission_report=_local_commission_report(_local_commission()),
+        completed_order_snapshot=_completed_order_snapshot(
+            _completed_order(order_ref="different-intent-from-completed-order")
+        ),
+    )
+    assert result.verified is False
+    assert any(
+        "completed-order orderRef conflicts with the execution-record orderRef" in b
+        for b in result.blockers
+    )
+
+
+def test_execution_order_ref_agreeing_with_completed_order_verifies():
+    # Both independent sources present and agreeing: still verifies, and the
+    # agreement is itself a stronger proof (not merely tolerated).
+    result = _verify(
+        [_fill()],
+        execution_snapshot=_execution_snapshot(_execution(order_ref=DEFAULT_INTENT_ID)),
+        commission_snapshot=_commission_snapshot(_commission()),
+        local_commission_report=_local_commission_report(_local_commission()),
+        completed_order_snapshot=_completed_order_snapshot(
+            _completed_order(order_ref=DEFAULT_INTENT_ID)
+        ),
+    )
+    assert result.verified is True
+
+
+def test_both_order_ref_sources_missing_fails_closed():
+    # Both sources missing: no execution-record orderRef, and the
+    # completed-order snapshot (ready, but empty) has nothing for this
+    # perm_id either. Must fail closed as missing evidence.
+    result = _verify(
+        [_fill()],
+        execution_snapshot=_execution_snapshot(_execution()),  # no order_ref
+        commission_snapshot=_commission_snapshot(_commission()),
+        local_commission_report=_local_commission_report(_local_commission()),
+        completed_order_snapshot=_completed_order_snapshot(),  # empty
+    )
+    assert result.verified is False
+    assert any(
+        "no execution-record orderRef and no matching broker completed-order "
+        "evidence" in b
+        for b in result.blockers
+    )
 
 
 def test_missing_completed_order_evidence_fails_closed():

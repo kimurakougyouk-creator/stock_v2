@@ -303,13 +303,38 @@ def verify_broker_provenance_for_strategy_fills(
     the fill's local ``reference_price`` exactly, and, for any fill whose
     currency differs from ``account_currency``, the local
     ``fx_to_account_rate`` must equal an independently fetched broker
-    historical FX rate exactly. Every matched execution's broker-side order
-    must also carry an ``orderRef`` (IBKR's immutable, broker-persisted field,
-    set at order placement -- see ``ibkr_paper_order_sender.py``) equal to the
-    fill's own ``order_intent_id``. Missing, mismatched, or conflicting
-    evidence fails closed; nothing is guessed, back-filled, or
-    tolerance-rounded (other than the bounded, justified clock-skew tolerance
-    above).
+    historical FX rate exactly.
+
+    Every matched execution's own ``orderRef`` (IBKR's immutable,
+    broker-persisted field, set at order placement -- see
+    ``ibkr_paper_order_sender.py`` -- and now also captured directly off the
+    broker's execDetails callback, see ``ibkr_execution_snapshot.py``'s
+    ``IbkrExecutionEvidence.order_ref``) must also equal the fill's own
+    ``order_intent_id``. Two independent broker-side sources can carry this
+    orderRef: the execution record itself (``execution.order_ref``) and the
+    broker's completed-order history (``completed_order.order_ref``, via
+    ``reqCompletedOrders``). The execution-record source is preferred because
+    it arrives on the same already-reliable callback that supplies exec_id and
+    perm_id; the completed-order history has been observed empty or
+    transiently unavailable even moments after a genuine fill. Precedence:
+
+    - If the execution record carries a non-empty ``order_ref``, it alone is
+      sufficient to pass this check (subject to matching ``order_intent_id``
+      exactly). The completed-order snapshot is not required to be ready or
+      to contain this order in that case. If the completed-order snapshot
+      *does* also carry a value for this order, it must agree with the
+      execution-record value -- any disagreement between the two independent
+      sources fails closed as an explicit conflict, never silently dropped.
+    - If the execution record's ``order_ref`` is empty, this check falls back
+      to the completed-order snapshot exactly as before: the snapshot must be
+      ready and must contain a matching, non-empty, exactly-equal orderRef
+      for this order's perm_id.
+    - If neither source supplies a usable orderRef, the fill fails closed as
+      missing evidence.
+
+    Missing, mismatched, or conflicting evidence fails closed; nothing is
+    guessed, back-filled, or tolerance-rounded (other than the bounded,
+    justified clock-skew tolerance above).
 
     Checking identity (symbol/side/currency/quantity) alone is not enough: a
     local fill whose ``reference_price``, commission amount, timestamp, or FX
@@ -331,10 +356,16 @@ def verify_broker_provenance_for_strategy_fills(
         blockers.append("Paper execution snapshot is not ready")
     if not commission_snapshot.ready:
         blockers.append("Paper commission snapshot is not ready")
-    if not completed_order_snapshot.ready:
-        blockers.append("Paper completed-order snapshot is not ready")
     if blockers:
         return BrokerProvenanceResult(False, tuple(blockers), 0, len(fills))
+    # Unlike the execution/commission snapshots above, an unready
+    # completed-order snapshot does not blanket-fail every fill here: a fill
+    # whose execution record already carries its own orderRef (see the
+    # per-fill orderRef precedence below) can still be verified without it.
+    # A fill that has no execution-record orderRef and therefore needs the
+    # completed-order snapshot fails per-fill, with an explicit reason,
+    # further down -- never silently.
+    completed_order_snapshot_unready = not completed_order_snapshot.ready
     if not fills:
         return BrokerProvenanceResult(
             False, ("no natural strategy fills were supplied",), 0, 0
@@ -460,22 +491,53 @@ def verify_broker_provenance_for_strategy_fills(
                 first_execution_time = (
                     _normalized_execution_time(execution.time) or execution.time
                 )
+            execution_order_ref = str(execution.order_ref or "").strip()
             completed_order = completed_orders_by_perm_id.get(execution.perm_id)
-            if completed_order is None:
-                fill_blocked = True
-                blockers.append(
-                    f"strategy fill #{position} exec_id={exec_id} has no matching "
-                    "broker completed-order evidence to verify its order_intent_id"
-                )
-                continue
-            broker_order_ref = str(completed_order.order_ref or "").strip()
-            if not broker_order_ref or broker_order_ref != order_intent_id:
-                fill_blocked = True
-                blockers.append(
-                    f"strategy fill #{position} exec_id={exec_id} broker order "
-                    "orderRef does not match the local order_intent_id"
-                )
-                continue
+            completed_order_ref = (
+                str(completed_order.order_ref or "").strip() if completed_order is not None else ""
+            )
+            if execution_order_ref:
+                if execution_order_ref != order_intent_id:
+                    fill_blocked = True
+                    blockers.append(
+                        f"strategy fill #{position} exec_id={exec_id} execution-record "
+                        "orderRef does not match the local order_intent_id"
+                    )
+                    continue
+                if completed_order_ref and completed_order_ref != execution_order_ref:
+                    fill_blocked = True
+                    blockers.append(
+                        f"strategy fill #{position} exec_id={exec_id} completed-order "
+                        "orderRef conflicts with the execution-record orderRef"
+                    )
+                    continue
+                # Verified via the execution-record orderRef; the
+                # completed-order snapshot is not required to be ready or to
+                # contain this order.
+            else:
+                if completed_order_snapshot_unready:
+                    fill_blocked = True
+                    blockers.append(
+                        f"strategy fill #{position} exec_id={exec_id} has no "
+                        "execution-record orderRef, and the broker completed-order "
+                        "snapshot is not ready to verify its order_intent_id"
+                    )
+                    continue
+                if completed_order is None:
+                    fill_blocked = True
+                    blockers.append(
+                        f"strategy fill #{position} exec_id={exec_id} has no "
+                        "execution-record orderRef and no matching broker "
+                        "completed-order evidence to verify its order_intent_id"
+                    )
+                    continue
+                if not completed_order_ref or completed_order_ref != order_intent_id:
+                    fill_blocked = True
+                    blockers.append(
+                        f"strategy fill #{position} exec_id={exec_id} broker order "
+                        "orderRef does not match the local order_intent_id"
+                    )
+                    continue
             commission = commissions_by_id.get(exec_id)
             if commission is None:
                 fill_blocked = True
