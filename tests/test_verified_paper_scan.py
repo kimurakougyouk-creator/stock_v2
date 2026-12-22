@@ -346,6 +346,17 @@ def test_classify_paper_execution_error_connection_failed_without_codes_is_still
     assert label == module.EXECUTION_ERROR_CLASS_BROKER_CONNECTION_FAILED
 
 
+def test_classify_paper_execution_error_pre_send_disconnect_is_connection_failed():
+    # Codex review finding: ExecutionService.execute_ibkr_paper_order()'s own
+    # pre-send connection check (service.py) raises the distinct message
+    # "IBKRへ接続されていません" when the broker connection is found to be
+    # down right before placing the order -- a different message from the
+    # initial broker-selection loop's "IBKR Paperへ接続できません". This was
+    # previously unmatched and fell through to the generic UNKNOWN_ERROR.
+    label = module.classify_paper_execution_error("IBKRへ接続されていません")
+    assert label == module.EXECUTION_ERROR_CLASS_BROKER_CONNECTION_FAILED
+
+
 def test_classify_paper_execution_error_broker_fill_confirmation_timeout():
     message = (
         "IBKR PaperでFilledを確認できなかったため、注文済みとして記録しません。"

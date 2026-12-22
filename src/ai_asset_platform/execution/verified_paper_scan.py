@@ -127,6 +127,13 @@ def classify_paper_execution_error(
         if codes:
             return f"{EXECUTION_ERROR_CLASS_BROKER_CONNECTION_FAILED}(ibkr_error_codes={codes})"
         return EXECUTION_ERROR_CLASS_BROKER_CONNECTION_FAILED
+    # ExecutionService.execute_ibkr_paper_order()'s own pre-send connection
+    # check (service.py) raises this distinct message -- a connection loss
+    # discovered right before placing the order, not during the initial
+    # broker-selection loop above. Previously unmatched here, so it fell
+    # through to the generic UNKNOWN_ERROR (Codex review finding).
+    if "IBKRへ接続されていません" in text:
+        return EXECUTION_ERROR_CLASS_BROKER_CONNECTION_FAILED
     return EXECUTION_ERROR_CLASS_UNKNOWN_ERROR
 
 
