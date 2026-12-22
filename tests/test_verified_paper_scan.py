@@ -176,6 +176,38 @@ def test_executor_failure_without_error_codes_attribute_omits_the_key(monkeypatc
     assert "ibkr_error_codes" not in result["execution_errors"][0]
 
 
+def test_executor_failure_carries_structured_fill_timeout_flag(monkeypatch):
+    monkeypatch.setattr(module.order_manager, "get_open_positions", lambda: {})
+    monkeypatch.setattr(module, "verified_paper_test_quantity_for_ticker", lambda ticker: 1)
+
+    def fail(*args):
+        exc = RuntimeError("IBKR PaperでFilledを確認できなかったため、注文済みとして記録しません。")
+        exc.broker_fill_timed_out = True
+        raise exc
+
+    result = module.execute_verified_actions_from_scan(
+        {"records": [_record()], "errors": []},
+        execute_order=fail,
+        settings=_settings(),
+    )
+    assert result["execution_errors"][0]["broker_fill_timed_out"] is True
+
+
+def test_executor_failure_without_fill_timeout_attribute_omits_the_key(monkeypatch):
+    monkeypatch.setattr(module.order_manager, "get_open_positions", lambda: {})
+    monkeypatch.setattr(module, "verified_paper_test_quantity_for_ticker", lambda ticker: 1)
+
+    def fail(*args):
+        raise RuntimeError("uncertain broker state")
+
+    result = module.execute_verified_actions_from_scan(
+        {"records": [_record()], "errors": []},
+        execute_order=fail,
+        settings=_settings(),
+    )
+    assert "broker_fill_timed_out" not in result["execution_errors"][0]
+
+
 def test_classify_paper_execution_error_market_session_blocked():
     message = (
         "verified Paper market-session guard blocked order: "
@@ -298,14 +330,61 @@ def test_classify_paper_execution_error_connection_failed_keeps_error_codes():
         "(ibkr_error_codes=[326]) | port=7497: connect returned False "
         "(ibkr_error_codes=[502])"
     )
-    assert label == "UNKNOWN_ERROR(ibkr_error_codes=[326, 502])"
+    assert label == "BROKER_CONNECTION_FAILED(ibkr_error_codes=[326, 502])"
+    assert "port=4002" not in label
 
 
-def test_classify_paper_execution_error_connection_failed_without_codes_falls_back():
+def test_classify_paper_execution_error_connection_failed_without_codes_is_still_labeled():
+    # Regression: previously a connection failure with no extractable IBKR
+    # error code fell all the way through to the generic UNKNOWN_ERROR,
+    # making it indistinguishable from a true unclassified error (the exact
+    # ambiguity this fix removes -- see the 2026-12-22 9432.T UNKNOWN_ERROR
+    # investigation). It must now still be labeled BROKER_CONNECTION_FAILED.
     label = module.classify_paper_execution_error(
         "IBKR Paperへ接続できません: port=4002: Connection refused | port=7497: Connection refused"
     )
-    assert label == module.EXECUTION_ERROR_CLASS_UNKNOWN_ERROR
+    assert label == module.EXECUTION_ERROR_CLASS_BROKER_CONNECTION_FAILED
+
+
+def test_classify_paper_execution_error_pre_send_disconnect_is_connection_failed():
+    # Codex review finding: ExecutionService.execute_ibkr_paper_order()'s own
+    # pre-send connection check (service.py) raises the distinct message
+    # "IBKRへ接続されていません" when the broker connection is found to be
+    # down right before placing the order -- a different message from the
+    # initial broker-selection loop's "IBKR Paperへ接続できません". This was
+    # previously unmatched and fell through to the generic UNKNOWN_ERROR.
+    label = module.classify_paper_execution_error("IBKRへ接続されていません")
+    assert label == module.EXECUTION_ERROR_CLASS_BROKER_CONNECTION_FAILED
+
+
+def test_classify_paper_execution_error_broker_fill_confirmation_timeout():
+    message = (
+        "IBKR PaperでFilledを確認できなかったため、注文済みとして記録しません。"
+        "status=PendingSubmit"
+    )
+    # Without the structured timeout signal, this stays the existing label.
+    assert module.classify_paper_execution_error(message) == (
+        module.EXECUTION_ERROR_CLASS_BROKER_FILL_UNCONFIRMED
+    )
+    assert module.classify_paper_execution_error(
+        message, fill_confirmation_timed_out=False
+    ) == module.EXECUTION_ERROR_CLASS_BROKER_FILL_UNCONFIRMED
+    # The structured (never text-derived) timeout flag selects the more
+    # specific label.
+    assert module.classify_paper_execution_error(
+        message, fill_confirmation_timed_out=True
+    ) == module.EXECUTION_ERROR_CLASS_BROKER_FILL_CONFIRMATION_TIMEOUT
+
+
+def test_classify_paper_execution_error_timeout_flag_is_ignored_for_other_labels():
+    # fill_confirmation_timed_out must only ever affect the
+    # BROKER_FILL_UNCONFIRMED branch -- passing it alongside an unrelated
+    # message must not leak into, or change, any other label.
+    label = module.classify_paper_execution_error(
+        "verified Paper preflight blocked order: allocation limit",
+        fill_confirmation_timed_out=True,
+    )
+    assert label == module.EXECUTION_ERROR_CLASS_PREFLIGHT_BLOCKED
 
 
 def test_classify_paper_execution_error_unknown_falls_back_without_leaking_text():

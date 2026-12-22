@@ -32,6 +32,8 @@ EXECUTION_ERROR_CLASS_INSUFFICIENT_HOLDINGS = "INSUFFICIENT_HOLDINGS"
 EXECUTION_ERROR_CLASS_INVALID_REFERENCE_PRICE = "INVALID_REFERENCE_PRICE"
 EXECUTION_ERROR_CLASS_HOLDING_AGE_ERROR = "HOLDING_AGE_ERROR"
 EXECUTION_ERROR_CLASS_BROKER_FILL_UNCONFIRMED = "BROKER_FILL_UNCONFIRMED"
+EXECUTION_ERROR_CLASS_BROKER_FILL_CONFIRMATION_TIMEOUT = "BROKER_FILL_CONFIRMATION_TIMEOUT"
+EXECUTION_ERROR_CLASS_BROKER_CONNECTION_FAILED = "BROKER_CONNECTION_FAILED"
 EXECUTION_ERROR_CLASS_EXECUTION_NOT_ATTEMPTED = "EXECUTION_NOT_ATTEMPTED"
 EXECUTION_ERROR_CLASS_BROKER_RESULT_MISSING = "BROKER_RESULT_MISSING"
 EXECUTION_ERROR_CLASS_STRATEGY_IDENTITY_ERROR = "STRATEGY_IDENTITY_ERROR"
@@ -59,13 +61,24 @@ def _extract_ibkr_error_codes(text: str) -> list[int]:
     return sorted(codes)
 
 
-def classify_paper_execution_error(message: str) -> str:
+def classify_paper_execution_error(
+    message: str, *, fill_confirmation_timed_out: bool | None = None
+) -> str:
     """Map a raw Paper execution-error message to a fixed, pre-approved label.
 
     Only the returned label (never ``message`` itself) is safe to print to the
     autopilot log: broker result text embedded in some of these messages
     (order_id, IBKR error strings) is not guaranteed to be free of
     account-identifying detail, so the raw text is intentionally discarded.
+
+    ``fill_confirmation_timed_out`` is an optional *structured* signal (the
+    broker order result's own ``timed_out`` boolean, read by the caller --
+    never parsed out of ``message``'s text) that further splits the
+    BROKER_FILL_UNCONFIRMED case: when the order was attempted, a broker
+    result was obtained, and the fill simply could not be confirmed, this
+    distinguishes "we never heard back in time" from "we got a final answer
+    and it wasn't a fill" without ever reading or persisting the broker's own
+    free-text fields.
     """
     text = str(message or "")
 
@@ -90,6 +103,8 @@ def classify_paper_execution_error(message: str) -> str:
     if "結果を取得できませんでした" in text:
         return EXECUTION_ERROR_CLASS_BROKER_RESULT_MISSING
     if "Filledを確認できなかった" in text:
+        if fill_confirmation_timed_out:
+            return EXECUTION_ERROR_CLASS_BROKER_FILL_CONFIRMATION_TIMEOUT
         return EXECUTION_ERROR_CLASS_BROKER_FILL_UNCONFIRMED
     if (
         "strategy checkout changed" in text
@@ -110,7 +125,15 @@ def classify_paper_execution_error(message: str) -> str:
     if "IBKR Paperへ接続できません" in text:
         codes = _extract_ibkr_error_codes(text)
         if codes:
-            return f"{EXECUTION_ERROR_CLASS_UNKNOWN_ERROR}(ibkr_error_codes={codes})"
+            return f"{EXECUTION_ERROR_CLASS_BROKER_CONNECTION_FAILED}(ibkr_error_codes={codes})"
+        return EXECUTION_ERROR_CLASS_BROKER_CONNECTION_FAILED
+    # ExecutionService.execute_ibkr_paper_order()'s own pre-send connection
+    # check (service.py) raises this distinct message -- a connection loss
+    # discovered right before placing the order, not during the initial
+    # broker-selection loop above. Previously unmatched here, so it fell
+    # through to the generic UNKNOWN_ERROR (Codex review finding).
+    if "IBKRへ接続されていません" in text:
+        return EXECUTION_ERROR_CLASS_BROKER_CONNECTION_FAILED
     return EXECUTION_ERROR_CLASS_UNKNOWN_ERROR
 
 
@@ -247,6 +270,14 @@ def execute_verified_actions_from_scan(
             structured_codes = getattr(exc, "ibkr_error_codes", None)
             if structured_codes:
                 error_entry["ibkr_error_codes"] = structured_codes
+            # Same pattern for the broker order result's own structured
+            # ``timed_out`` boolean: present only when an order was attempted
+            # and a broker result was obtained but the fill could not be
+            # confirmed (see paper_trading_runner._execute_confirmed_ibkr_paper_order).
+            # Never derived from this message's text.
+            fill_confirmation_timed_out = getattr(exc, "broker_fill_timed_out", None)
+            if fill_confirmation_timed_out is not None:
+                error_entry["broker_fill_timed_out"] = bool(fill_confirmation_timed_out)
             execution_errors.append(error_entry)
             continue
 

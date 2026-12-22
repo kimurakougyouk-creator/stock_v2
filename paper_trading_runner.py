@@ -194,7 +194,9 @@ def _validated_ibkr_error_codes(raw_codes) -> list[int]:
     return sorted(codes)
 
 
-def _structured_execution_diagnostic(raw_error: str, structured_error_codes=None) -> dict:
+def _structured_execution_diagnostic(
+    raw_error: str, structured_error_codes=None, fill_confirmation_timed_out=None
+) -> dict:
     """Reduce an execution failure to a safe, closed-vocabulary diagnostic.
 
     Only two things are ever persisted:
@@ -209,6 +211,13 @@ def _structured_execution_diagnostic(raw_error: str, structured_error_codes=None
       from any text rendering of either. This function itself never reads
       ``raw_error`` for anything but the fixed classification label.
 
+    ``fill_confirmation_timed_out`` is likewise structured-only (the broker
+    order result's own ``timed_out`` boolean, see
+    _execute_confirmed_ibkr_paper_order) and is only ever used to pick
+    between the two closed BROKER_FILL_UNCONFIRMED / BROKER_FILL_CONFIRMATION_TIMEOUT
+    labels inside classify_paper_execution_error() -- it is never itself
+    persisted.
+
     Earlier revisions tried to pull numeric codes (and, before that, other
     free-text fields) out of raw_error's *text*: first an allowlisted-field
     regex, then a regex over the order result's ``errors=[...]`` string
@@ -221,8 +230,8 @@ def _structured_execution_diagnostic(raw_error: str, structured_error_codes=None
 
     classify_paper_execution_error() itself still embeds that same kind of
     text-derived content for ONE label: for a connection failure it returns
-    ``UNKNOWN_ERROR(ibkr_error_codes=[...])``, with the bracketed codes read
-    out of raw_error's text by its own (separate, unmodified)
+    ``BROKER_CONNECTION_FAILED(ibkr_error_codes=[...])``, with the bracketed
+    codes read out of raw_error's text by its own (separate, unmodified)
     _extract_ibkr_error_codes() call -- used for main()'s printed console
     line, where that has always been acceptable. Codex review found that
     persisting that return value verbatim as this diagnostic's ``label``
@@ -232,7 +241,9 @@ def _structured_execution_diagnostic(raw_error: str, structured_error_codes=None
     the printed console line (main()'s own direct call) is unaffected.
     """
     text = str(raw_error)
-    label = classify_paper_execution_error(text)
+    label = classify_paper_execution_error(
+        text, fill_confirmation_timed_out=fill_confirmation_timed_out
+    )
     base_label = label.split("(", 1)[0]
     diagnostic: dict = {"label": base_label}
     codes = _validated_ibkr_error_codes(structured_error_codes)
@@ -241,7 +252,9 @@ def _structured_execution_diagnostic(raw_error: str, structured_error_codes=None
     return diagnostic
 
 
-def _record_execution_diagnostic(ticker: str, raw_error: str, structured_error_codes=None) -> None:
+def _record_execution_diagnostic(
+    ticker: str, raw_error: str, structured_error_codes=None, fill_confirmation_timed_out=None
+) -> None:
     """Persist only the fixed classification label and numeric IBKR error
     codes for an execution failure, so a future UNKNOWN_ERROR/
     BROKER_FILL_UNCONFIRMED occurrence can still be root-caused -- without
@@ -252,7 +265,9 @@ def _record_execution_diagnostic(ticker: str, raw_error: str, structured_error_c
     never raise: a diagnostics-write failure must not fail the trading run.
     """
     try:
-        diagnostic = _structured_execution_diagnostic(raw_error, structured_error_codes)
+        diagnostic = _structured_execution_diagnostic(
+            raw_error, structured_error_codes, fill_confirmation_timed_out
+        )
         RAW_EXECUTION_DIAGNOSTICS_PATH.parent.mkdir(parents=True, exist_ok=True)
         with RAW_EXECUTION_DIAGNOSTICS_PATH.open("a", encoding="utf-8") as file:
             file.write(
@@ -385,6 +400,14 @@ def _execute_confirmed_ibkr_paper_order(
     )
     if confirmed is None:
         error = RuntimeError(_describe_unconfirmed_ibkr_result(execution))
+        # Structured (never text-derived) signal distinguishing "the fill
+        # confirmation wait itself timed out" from "we got a final broker
+        # result and it still wasn't a fill" -- read directly from the
+        # broker result's own typed ``timed_out`` field, never parsed out of
+        # this exception's message. Absent (None) when no broker result was
+        # obtained at all (see _describe_unconfirmed_ibkr_result above).
+        if result is not None:
+            error.broker_fill_timed_out = bool(getattr(result, "timed_out", False))
         # Carry the broker result's own structured error codes on the
         # exception so the diagnostic writer can persist them without ever
         # having to parse this message's text (see
@@ -460,8 +483,12 @@ def main() -> None:
             continue
         ticker = entry.get("ticker", "UNKNOWN")
         raw_error = entry.get("error", "")
-        label = classify_paper_execution_error(raw_error)
-        _record_execution_diagnostic(ticker, raw_error, entry.get("ibkr_error_codes"))
+        structured_codes = entry.get("ibkr_error_codes")
+        fill_confirmation_timed_out = entry.get("broker_fill_timed_out")
+        label = classify_paper_execution_error(
+            raw_error, fill_confirmation_timed_out=fill_confirmation_timed_out
+        )
+        _record_execution_diagnostic(ticker, raw_error, structured_codes, fill_confirmation_timed_out)
         print(f"  - {ticker}: {label}")
     print("=" * 50)
 
