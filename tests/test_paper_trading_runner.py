@@ -205,10 +205,31 @@ def test_structured_execution_diagnostic_records_connection_error_codes_passed_i
     record = json.loads(diagnostics_path.read_text(encoding="utf-8").strip())
     # Only the fixed label prefix is persisted -- classify_paper_execution_error()'s
     # own text-derived "(ibkr_error_codes=[...])" suffix (used for main()'s
-    # printed console line) is never part of the persisted diagnostic.
-    assert record["label"] == "UNKNOWN_ERROR"
+    # printed console line) is never part of the persisted diagnostic. A
+    # connection failure now gets its own dedicated label (previously
+    # indistinguishable from a true unclassified UNKNOWN_ERROR).
+    assert record["label"] == "BROKER_CONNECTION_FAILED"
     assert record["ibkr_error_codes"] == [326, 502]
     assert set(record) == {"recorded_at", "ticker", "label", "ibkr_error_codes"}
+
+
+def test_structured_execution_diagnostic_records_fill_confirmation_timeout(monkeypatch, tmp_path):
+    diagnostics_path = tmp_path / "paper_execution_raw_diagnostics.jsonl"
+    monkeypatch.setattr(paper_trading_runner, "RAW_EXECUTION_DIAGNOSTICS_PATH", diagnostics_path)
+    raw_error = "IBKR PaperでFilledを確認できなかったため、注文済みとして記録しません。status=PendingSubmit"
+
+    # Without the structured timeout flag, the existing (broader) label.
+    paper_trading_runner._record_execution_diagnostic("9432.T", raw_error, None, False)
+    record = json.loads(diagnostics_path.read_text(encoding="utf-8").strip())
+    assert record["label"] == "BROKER_FILL_UNCONFIRMED"
+
+    diagnostics_path.write_text("", encoding="utf-8")
+    # With it, the more specific timeout label -- never derived from
+    # raw_error's text, only from the caller-supplied structured flag.
+    paper_trading_runner._record_execution_diagnostic("9432.T", raw_error, None, True)
+    record = json.loads(diagnostics_path.read_text(encoding="utf-8").strip())
+    assert record["label"] == "BROKER_FILL_CONFIRMATION_TIMEOUT"
+    assert set(record) == {"recorded_at", "ticker", "label"}
 
 
 def test_structured_execution_diagnostic_never_parses_codes_out_of_raw_error_text(monkeypatch, tmp_path):
@@ -237,10 +258,10 @@ def test_structured_execution_diagnostic_never_parses_codes_out_of_raw_error_tex
 
 def test_structured_execution_diagnostic_never_embeds_text_derived_digits_in_label(tmp_path, monkeypatch):
     # Codex P1 (HEAD e1a6564): classify_paper_execution_error() itself
-    # returns "UNKNOWN_ERROR(ibkr_error_codes=[...])" for a connection
-    # failure, with the bracketed codes read out of raw_error's *text* by
-    # its own separate, unmodified extractor (used for main()'s printed
-    # console line). Persisting that return value verbatim as this
+    # returns "BROKER_CONNECTION_FAILED(ibkr_error_codes=[...])" for a
+    # connection failure, with the bracketed codes read out of raw_error's
+    # *text* by its own separate, unmodified extractor (used for main()'s
+    # printed console line). Persisting that return value verbatim as this
     # diagnostic's "label" reintroduced the leak through a different field:
     # an implausibly large/crafted number inside raw_error's text survived
     # into the persisted label even with ibkr_error_codes=[] validated and
@@ -254,7 +275,7 @@ def test_structured_execution_diagnostic_never_embeds_text_derived_digits_in_lab
     paper_trading_runner._record_execution_diagnostic("AAPL", raw_error, [])
 
     record = json.loads(diagnostics_path.read_text(encoding="utf-8").strip())
-    assert record["label"] == "UNKNOWN_ERROR"
+    assert record["label"] == "BROKER_CONNECTION_FAILED"
     assert "12345678901234567890" not in json.dumps(record)
     assert "ibkr_error_codes" not in record
 
@@ -363,6 +384,71 @@ def test_execute_confirmed_order_attaches_validated_codes_from_structured_broker
     assert excinfo.value.ibkr_error_codes == [201]
 
 
+def test_execute_confirmed_order_attaches_structured_fill_timeout_flag(monkeypatch):
+    # End-to-end: when the broker result's own typed ``timed_out`` field is
+    # True, _execute_confirmed_ibkr_paper_order's RuntimeError must carry
+    # that as a structured attribute (never derived from the exception's
+    # message text) so callers can distinguish "the fill wait itself timed
+    # out" from "we got a final answer that wasn't a fill".
+    _allow_preflight(monkeypatch, fx=1.0)
+    broker_result = SimpleNamespace(
+        status="PendingSubmit",
+        sent=True,
+        order_id=123,
+        reached_terminal=False,
+        timed_out=True,
+        last_known_status="PendingSubmit",
+        filled_quantity=0.0,
+        avg_fill_price=None,
+        message=None,
+        errors=[],
+    )
+    execution = SimpleNamespace(attempted=True, reason="submitted", broker_result=broker_result)
+    monkeypatch.setattr(
+        paper_trading_runner, "execute_approved_signal_via_ibkr_paper", lambda **kwargs: execution
+    )
+    with pytest.raises(RuntimeError) as excinfo:
+        paper_trading_runner._execute_confirmed_ibkr_paper_order("9432.T", "BUY", 100, 150.0)
+    assert excinfo.value.broker_fill_timed_out is True
+
+
+def test_execute_confirmed_order_fill_timeout_flag_is_false_when_not_timed_out(monkeypatch):
+    _allow_preflight(monkeypatch, fx=1.0)
+    broker_result = SimpleNamespace(
+        status="Cancelled",
+        sent=True,
+        order_id=123,
+        reached_terminal=True,
+        timed_out=False,
+        last_known_status="Cancelled",
+        filled_quantity=0.0,
+        avg_fill_price=None,
+        message=None,
+        errors=[],
+    )
+    execution = SimpleNamespace(attempted=True, reason="submitted", broker_result=broker_result)
+    monkeypatch.setattr(
+        paper_trading_runner, "execute_approved_signal_via_ibkr_paper", lambda **kwargs: execution
+    )
+    with pytest.raises(RuntimeError) as excinfo:
+        paper_trading_runner._execute_confirmed_ibkr_paper_order("9432.T", "BUY", 100, 150.0)
+    assert excinfo.value.broker_fill_timed_out is False
+
+
+def test_execute_confirmed_order_omits_fill_timeout_flag_when_result_missing(monkeypatch):
+    # When execute_approved_signal_via_ibkr_paper's own broker_result is
+    # None (BROKER_RESULT_MISSING), there is no structured timed_out field
+    # to read -- the attribute must not be set at all (not even False).
+    _allow_preflight(monkeypatch, fx=1.0)
+    execution = SimpleNamespace(attempted=True, reason="submitted", broker_result=None)
+    monkeypatch.setattr(
+        paper_trading_runner, "execute_approved_signal_via_ibkr_paper", lambda **kwargs: execution
+    )
+    with pytest.raises(RuntimeError) as excinfo:
+        paper_trading_runner._execute_confirmed_ibkr_paper_order("9432.T", "BUY", 100, 150.0)
+    assert not hasattr(excinfo.value, "broker_fill_timed_out")
+
+
 def test_main_persists_genuine_connection_error_code_end_to_end(monkeypatch, capsys, tmp_path):
     # End-to-end regression: a real connection-failure code (326) must still
     # reach the persisted diagnostic now that the legacy text-marker parser
@@ -388,10 +474,46 @@ def test_main_persists_genuine_connection_error_code_end_to_end(monkeypatch, cap
     )
     paper_trading_runner.main()
     output = capsys.readouterr().out
-    assert "AAPL: UNKNOWN_ERROR(ibkr_error_codes=[326, 502])" in output
+    assert "AAPL: BROKER_CONNECTION_FAILED(ibkr_error_codes=[326, 502])" in output
 
     record = json.loads(diagnostics_path.read_text(encoding="utf-8").strip())
     assert record["ibkr_error_codes"] == [326, 502]
+
+
+def test_main_distinguishes_fill_confirmation_timeout_end_to_end(monkeypatch, capsys, tmp_path):
+    # End-to-end: when the execution-errors entry carries the structured
+    # (never text-derived) broker_fill_timed_out=True flag -- exactly what
+    # verified_paper_scan.execute_verified_actions_from_scan() builds from
+    # _execute_confirmed_ibkr_paper_order's exception attribute -- both the
+    # printed console line and the persisted diagnostic must show the more
+    # specific BROKER_FILL_CONFIRMATION_TIMEOUT label, not the broader
+    # BROKER_FILL_UNCONFIRMED.
+    diagnostics_path = tmp_path / "paper_execution_raw_diagnostics.jsonl"
+    monkeypatch.setattr(paper_trading_runner, "RAW_EXECUTION_DIAGNOSTICS_PATH", diagnostics_path)
+    raw_error = (
+        "IBKR PaperでFilledを確認できなかったため、注文済みとして記録しません。"
+        "status=PendingSubmit / sent=True / timeout=True"
+    )
+    monkeypatch.setattr(
+        paper_trading_runner,
+        "run_paper_trading",
+        lambda: {
+            "records": [{} for _ in range(1)],
+            "errors": [raw_error],
+            "execution_errors": [
+                {"ticker": "9432.T", "error": raw_error, "broker_fill_timed_out": True}
+            ],
+        },
+    )
+    paper_trading_runner.main()
+    output = capsys.readouterr().out
+    assert "9432.T: BROKER_FILL_CONFIRMATION_TIMEOUT" in output
+    assert "9432.T: BROKER_FILL_UNCONFIRMED" not in output
+    assert "PendingSubmit" not in output
+
+    record = json.loads(diagnostics_path.read_text(encoding="utf-8").strip())
+    assert record["label"] == "BROKER_FILL_CONFIRMATION_TIMEOUT"
+    assert set(record) == {"recorded_at", "ticker", "label"}
 
 
 def test_record_execution_diagnostic_never_raises_on_write_failure(monkeypatch):
@@ -433,7 +555,7 @@ def test_paper_runner_main_prints_ibkr_error_code_on_connection_failure(monkeypa
     )
     paper_trading_runner.main()
     output = capsys.readouterr().out
-    assert "AAPL: UNKNOWN_ERROR(ibkr_error_codes=[326, 502])" in output
+    assert "AAPL: BROKER_CONNECTION_FAILED(ibkr_error_codes=[326, 502])" in output
     assert "connect returned False" not in output
     assert "port=4002" not in output
     assert "port=7497" not in output
