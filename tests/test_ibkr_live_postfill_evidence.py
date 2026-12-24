@@ -350,6 +350,66 @@ def test_split_fill_aggregates_all_exec_ids_and_commissions():
     assert tuple(row.exec_id for row in result.executions) == ("exec-1", "exec-2")
 
 
+def test_conflicting_row_sharing_order_and_perm_id_fails_closed():
+    """A broker-global permId conflict (same order_id/perm_id, different
+    symbol/account/client) must fail closed instead of being silently
+    excluded by the matching filter while the legitimate row still proves
+    the fill."""
+    snapshot = _snapshot(
+        executions=(
+            _execution(exec_id="exec-1"),
+            _execution(
+                exec_id="exec-rogue",
+                symbol="TSLA",
+                client_id=999,
+                account_fingerprint="b" * 64,
+            ),
+        ),
+        commissions=(_commission(exec_id="exec-1"),),
+    )
+    result = match_live_postfill(
+        snapshot,
+        expected_account_fingerprint=FP,
+        ticker="AAPL",
+        side="BUY",
+        quantity=1,
+        order_id=77,
+        perm_id=88,
+        expected_client_id=681,
+    )
+    assert result.ready is False
+    assert result.native_cash_effect is None
+    assert any(
+        "conflicting symbol/sec_type/side/client_id/account row" in item
+        for item in result.blockers
+    )
+
+
+def test_conflicting_row_fails_closed_even_with_no_legitimate_match():
+    snapshot = _snapshot(
+        executions=(
+            _execution(exec_id="exec-rogue", symbol="TSLA", client_id=999),
+        ),
+        commissions=(),
+    )
+    result = match_live_postfill(
+        snapshot,
+        expected_account_fingerprint=FP,
+        ticker="AAPL",
+        side="BUY",
+        quantity=1,
+        order_id=77,
+        perm_id=88,
+        expected_client_id=681,
+    )
+    assert result.ready is False
+    assert any(
+        "conflicting symbol/sec_type/side/client_id/account row" in item
+        for item in result.blockers
+    )
+    assert any("no matching Live execution rows were found" in item for item in result.blockers)
+
+
 def test_split_fill_missing_one_commission_fails_closed():
     snapshot = _snapshot(
         executions=(
