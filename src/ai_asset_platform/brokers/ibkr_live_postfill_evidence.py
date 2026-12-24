@@ -389,9 +389,42 @@ def match_live_postfill(
         and row.client_id == expected_client_id
         and row.account_fingerprint == expected_fp
     ]
+
+    # A row can carry the expected order_id/perm_id while disagreeing on
+    # symbol/sec_type/side/client/account. That broker-global permId
+    # conflict must fail closed rather than being silently excluded by the
+    # `matches` filter above.
+    conflicting = [
+        row
+        for row in snapshot.executions
+        if row.order_id == int(order_id)
+        and row.perm_id == int(perm_id)
+        and (
+            row.symbol != symbol
+            or row.sec_type != "STK"
+            or row.side != normalized_side
+            or row.client_id != expected_client_id
+            or row.account_fingerprint != expected_fp
+        )
+    ]
+    if conflicting:
+        blockers.append(
+            "execution evidence with the expected order_id/perm_id contains a "
+            "conflicting symbol/sec_type/side/client_id/account row"
+        )
+
     if not matches:
         blockers.append("no matching Live execution rows were found")
         return LivePostFillMatch(False, tuple(blockers), None, None, None)
+    if blockers:
+        return LivePostFillMatch(
+            False,
+            tuple(blockers),
+            matches[0],
+            None,
+            None,
+            executions=tuple(matches),
+        )
 
     exec_ids = [str(row.exec_id or "").strip() for row in matches]
     if any(not value for value in exec_ids) or len(exec_ids) != len(set(exec_ids)):
