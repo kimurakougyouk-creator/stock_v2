@@ -1235,6 +1235,11 @@ def run_signal_scan(
                 "AIReason": ai_result.reason,
                 "AIProvider": ai_result.provider,
                 "AIAvailable": ai_result.available,
+                # getattr: judge_with_ai is monkeypatched in several tests
+                # with a loosely-typed stand-in that predates this field.
+                "AIFailureCategory": getattr(
+                    ai_result, "failure_category", ""
+                ),
                 "FinalSignal": final_decision.signal,
                 "FinalReason": final_decision.reason,
                 "StrategySourceSHA": _PROCESS_START_STRATEGY_SOURCE_SHA,
@@ -1260,6 +1265,7 @@ def run_signal_scan(
                 ma_long=signal_result["ma_long"],
                 ai_score=ai_result.score,
                 ai_provider=ai_result.provider,
+                ai_failure_category=final_decision.ai_failure_category,
             )
 
             print(

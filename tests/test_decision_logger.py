@@ -59,7 +59,36 @@ def test_log_decision_creates_csv_with_correct_values(
     assert rows[0]["MALong"] == "2300.0"
     assert rows[0]["AIScore"] == "88.0"
     assert rows[0]["AIProvider"] == "test-provider"
+    assert rows[0]["AIFailureCategory"] == ""
     assert rows[0]["Timestamp"]
+
+
+def test_log_decision_records_ai_failure_category(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    log_file = tmp_path / "results" / "decision_log.csv"
+    monkeypatch.setattr(decision_logger, "LOG_FILE", log_file)
+
+    decision_logger.log_decision(
+        ticker="7203.T",
+        final_signal="HOLD",
+        ordered=False,
+        reason="AIを利用できないため、安全側でHOLDとします。",
+        ai_signal="HOLD",
+        ai_confidence=0.0,
+        technical_signal="BUY",
+        ai_failure_category="TIMEOUT",
+    )
+
+    with log_file.open(
+        "r",
+        newline="",
+        encoding="utf-8-sig",
+    ) as file:
+        rows = list(csv.DictReader(file))
+
+    assert rows[0]["AIFailureCategory"] == "TIMEOUT"
 
 
 def test_log_decision_appends_without_duplicate_header(

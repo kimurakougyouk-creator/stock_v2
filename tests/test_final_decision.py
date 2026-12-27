@@ -7,6 +7,7 @@ def create_ai_result(
     signal: str,
     confidence: float = 80.0,
     available: bool = True,
+    failure_category: str = "",
 ) -> AIJudgeResult:
     return AIJudgeResult(
         signal=signal,
@@ -15,6 +16,7 @@ def create_ai_result(
         reason="テスト用AI判定",
         provider="test",
         available=available,
+        failure_category=failure_category,
     )
 
 
@@ -70,6 +72,21 @@ def test_unavailable_ai_becomes_hold() -> None:
 
     assert result.signal == "HOLD"
     assert result.ai_available is False
+
+
+def test_unavailable_ai_propagates_failure_category() -> None:
+    result = determine_final_decision(
+        "BUY",
+        create_ai_result(
+            signal="HOLD",
+            confidence=0.0,
+            available=False,
+            failure_category="TIMEOUT",
+        ),
+    )
+
+    assert result.signal == "HOLD"
+    assert result.ai_failure_category == "TIMEOUT"
 
 
 def test_technical_hold_remains_hold() -> None:

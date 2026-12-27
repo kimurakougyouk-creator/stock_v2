@@ -69,10 +69,41 @@ def _ledger_identity(path: Path) -> tuple[set[str], set[str]]:
     return intents, exec_ids
 
 
+def _normalized_execution_time(raw: str) -> str | None:
+    """Normalize IBKR's execDetails ``time`` string to ``"YYYYMMDD HH:MM:SS TZ"``.
+
+    Normally formatted exactly that way already, but this account's Gateway
+    has been observed to omit the trailing timezone token entirely, and to
+    separate the date and time with two spaces instead of one
+    (``"YYYYMMDD  HH:MM:SS"``, no IANA zone name) -- confirmed by comparing
+    IBKR's own ``reqCurrentTime`` UTC epoch against this host's wall clock,
+    which matched to the second while the host runs in
+    ``SETTINGS.account_timezone``. Passing that raw double-spaced,
+    timezone-less string straight to IBKR's own ``reqHistoricalData``
+    ``endDateTime`` is independently rejected by the broker with its own
+    error 10314 ("invalid date, time or time zone"), so this single-space,
+    explicit-timezone form must be used both for this module's own
+    timestamp parsing and for the broker-facing historical FX query --
+    not only the former.
+    """
+    parts = str(raw).strip().split()
+    if len(parts) == 2:
+        date_text, time_text = parts
+        timezone_name = SETTINGS.account_timezone
+    elif len(parts) == 3:
+        date_text, time_text, timezone_name = parts
+    else:
+        return None
+    return f"{date_text} {time_text} {timezone_name}"
+
+
 def _execution_reference_timestamp(raw: str) -> float | None:
+    normalized = _normalized_execution_time(raw)
+    if normalized is None:
+        return None
+    date_text, time_text, timezone_name = normalized.split(" ")
     try:
-        local_text, timezone_name = str(raw).strip().rsplit(" ", 1)
-        local = datetime.strptime(local_text, "%Y%m%d %H:%M:%S")
+        local = datetime.strptime(f"{date_text} {time_text}", "%Y%m%d %H:%M:%S")
         return local.replace(tzinfo=ZoneInfo(timezone_name)).timestamp()
     except (ValueError, ZoneInfoNotFoundError):
         return None
@@ -84,12 +115,18 @@ def _execution_fx_to_account(execution: IbkrExecutionEvidence) -> float | None:
     if source == target:
         return 1.0
     reference_timestamp = _execution_reference_timestamp(execution.time)
-    if len(source) != 3 or len(target) != 3 or reference_timestamp is None:
+    normalized_end_datetime = _normalized_execution_time(execution.time)
+    if (
+        len(source) != 3
+        or len(target) != 3
+        or reference_timestamp is None
+        or normalized_end_datetime is None
+    ):
         return None
     try:
         evidence = preview_ibkr_paper_historical_fx_rate(
             base_currency=source, quote_currency=target,
-            end_datetime=str(execution.time).strip(),
+            end_datetime=normalized_end_datetime,
             reference_timestamp=reference_timestamp,
         )
     except Exception:
