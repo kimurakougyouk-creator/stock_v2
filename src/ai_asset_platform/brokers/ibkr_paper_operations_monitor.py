@@ -805,7 +805,21 @@ def maybe_send_monitor_email_alert(
         from ai_asset_platform.notifications.mail import send_mail as send_mail_fn
 
     reasons = list(result.critical_reasons) + list(result.warning_reasons)
+    plain_language_summary = {
+        "HEALTHY": "状態：問題ありません。特に対応していただくことはありません。",
+        "WARNING": "状態：軽い注意が必要です。急ぎの対応は不要ですが、下の内容を確認してください。",
+        "CRITICAL": (
+            "状態：重大な異常です。証券会社（IBKR）に接続できていません。"
+            "確認をお願いします。なお、注文の変更・取消・再送信は行っていません。"
+        ),
+    }.get(
+        result.status,
+        f"状態：{result.status}。下の内容を確認してください。",
+    )
     body_lines = [
+        plain_language_summary,
+        "",
+        "---- ここから詳細（技術情報） ----",
         f"IBKR Paper operations monitor status: {result.status}",
         f"Checked at: {result.checked_at}",
         f"Open orders: {result.open_order_count}",
