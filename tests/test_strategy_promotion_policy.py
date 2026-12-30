@@ -144,6 +144,52 @@ def test_complete_enabled_policy_can_pass_but_never_authorizes_live():
     assert decision.blockers == ()
 
 
+def test_trades_within_declared_evaluation_scope_still_pass():
+    decision = evaluate_strategy_promotion(
+        _report(),
+        _policy(
+            evaluation_scope_tickers=("9432.T",),
+            evaluation_scope_start="2026-09-01T00:00:00+00:00",
+        ),
+        source_sha=SOURCE_SHA,
+        now=NOW,
+    )
+
+    assert decision.status == "PROMOTION_POLICY_PASS"
+    assert decision.promotion_policy_passed is True
+    assert decision.blockers == ()
+
+
+def test_trade_outside_declared_scope_ticker_blocks():
+    decision = evaluate_strategy_promotion(
+        _report(),
+        _policy(evaluation_scope_tickers=("AAPL",)),
+        source_sha=SOURCE_SHA,
+        now=NOW,
+    )
+
+    assert decision.promotion_policy_passed is False
+    assert any(
+        "outside the policy's declared evaluation_scope_tickers" in blocker
+        for blocker in decision.blockers
+    )
+
+
+def test_trade_before_declared_scope_start_blocks():
+    decision = evaluate_strategy_promotion(
+        _report(),
+        _policy(evaluation_scope_start="2026-12-01T00:00:00+00:00"),
+        source_sha=SOURCE_SHA,
+        now=NOW,
+    )
+
+    assert decision.promotion_policy_passed is False
+    assert any(
+        "before the policy's declared evaluation_scope_start" in blocker
+        for blocker in decision.blockers
+    )
+
+
 def test_missing_fee_accounting_blocks():
     report = _report()
     report["fees_accounted"] = False
